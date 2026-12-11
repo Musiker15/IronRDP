@@ -591,6 +591,7 @@ dependencies = [
  "ironrdp-egfx",
  "ironrdp-gfxredir",
  "ironrdp-graphics",
+ "ironrdp-keyboard-layout",
  "ironrdp-mmr",
  "ironrdp-pdu",
  "ironrdp-rail",
@@ -645,6 +646,10 @@ dependencies = [
  "wide",
  "yuv",
 ]
+
+[[package]]
+name = "ironrdp-keyboard-layout"
+version = "0.1.0"
 
 [[package]]
 name = "ironrdp-mmr"

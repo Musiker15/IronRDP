@@ -28,6 +28,7 @@ mod gfxredir;
 mod graphics;
 mod input;
 mod mmr;
+mod keyboard_layout;
 mod pcb;
 mod pdu;
 mod propertyset;
