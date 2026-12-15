@@ -153,6 +153,41 @@ pub(crate) fn list_windows(pids: &[i32]) -> Vec<NativeWindow> {
     windows
 }
 
+struct AxWindow {
+    bounds: Bounds,
+    title: Option<String>,
+    minimized: Option<bool>,
+}
+
+impl AxWindow {
+    fn read(element: &AXUIElement) -> anyhow::Result<Self> {
+        Ok(Self {
+            bounds: ax_bounds(element)?,
+            title: ax_string(element, "AXTitle"),
+            minimized: ax_attribute(element, "AXMinimized")
+                .ok()
+                .and_then(|value| value.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool)),
+        })
+    }
+
+    fn matches(&self, window: &NativeWindow, snapshot: &[NativeWindow]) -> bool {
+        let same_window = |other: &NativeWindow| {
+            window.pid == other.pid
+                && self.bounds == other.bounds
+                && !matches!((&self.title, &other.title), (Some(ax), Some(cg)) if ax != cg)
+        };
+        if !same_window(window) {
+            return false;
+        }
+        if self.minimized == Some(true) {
+            return window.minimized;
+        }
+        // CoreGraphics also marks hidden windows and windows on another Space as off screen.
+        // A visible match already accounts for this AX window, not a closed twin left in the snapshot.
+        !window.minimized || !snapshot.iter().any(|other| !other.minimized && same_window(other))
+    }
+}
+
 /// Reconciles off-screen window server entries and focused sheets with Accessibility.
 pub(crate) fn reconcile_windows(pid: i32, windows: &mut Vec<NativeWindow>) -> anyhow::Result<()> {
     if !windows.iter().any(|window| window.pid == pid) || (windows.len() == 1 && !windows[0].minimized) {
@@ -170,12 +205,17 @@ pub(crate) fn reconcile_windows(pid: i32, windows: &mut Vec<NativeWindow>) -> an
         let elements = ax_attribute(&app, "AXWindows")?;
         // SAFETY: AXWindows is a CFArray of AXUIElement.
         let elements: &CFArray<AXUIElement> = unsafe { &*(core::ptr::from_ref::<CFType>(&elements).cast()) };
-        let bounds = elements
+        let ax_windows = elements
             .iter()
-            .map(|element| ax_bounds(&element))
+            .map(|element| AxWindow::read(&element))
             .collect::<anyhow::Result<Vec<_>>>()?;
-        // CoreGraphics can retain a closed window long after AXWindows has dropped it.
-        windows.retain(|window| window.pid != pid || !window.minimized || bounds.contains(&window.bounds));
+        let closed: Vec<_> = windows
+            .iter()
+            .filter(|window| window.pid == pid && window.minimized)
+            .filter(|window| !ax_windows.iter().any(|ax| ax.matches(window, windows)))
+            .map(|window| window.id)
+            .collect();
+        windows.retain(|window| !closed.contains(&window.id));
     }
 
     // Panels and menus belong with the application's main document, not the first window in the list.
@@ -382,11 +422,12 @@ pub(crate) async fn window_action(window: &NativeWindow, action: WindowAction) -
     let window_id = window.id;
     loop {
         // Refresh the snapshot because bounds and title can change while Accessibility exposes the new window.
-        let current = list_windows(&[window.pid])
-            .into_iter()
+        let snapshot = list_windows(&[window.pid]);
+        let current = snapshot
+            .iter()
             .find(|current| current.id == window_id)
             .context("window closed before the action could be applied")?;
-        if window_action_once(&current, action)? {
+        if window_action_once(&snapshot, current, action)? {
             return Ok(());
         }
         if Instant::now() >= deadline {
@@ -396,7 +437,7 @@ pub(crate) async fn window_action(window: &NativeWindow, action: WindowAction) -
     }
 }
 
-fn window_action_once(window: &NativeWindow, action: WindowAction) -> anyhow::Result<bool> {
+fn window_action_once(snapshot: &[NativeWindow], window: &NativeWindow, action: WindowAction) -> anyhow::Result<bool> {
     ensure!(
         Permissions::query().accessibility,
         "Accessibility permission is not granted"
@@ -409,14 +450,17 @@ fn window_action_once(window: &NativeWindow, action: WindowAction) -> anyhow::Re
 
     let mut matches = Vec::new();
     for element in windows.iter() {
-        if ax_bounds(&element).ok() != Some(window.bounds) {
+        let ax = AxWindow::read(&element)?;
+        if !ax.matches(window, snapshot) {
             continue;
         }
-        if let Some(title) = &window.title {
-            if ax_string(&element, "AXTitle").is_some_and(|ax_title| &ax_title != title) {
-                continue;
-            }
-        }
+        ensure!(
+            !snapshot
+                .iter()
+                .any(|other| other.id != window.id && ax.matches(other, snapshot)),
+            "multiple native windows match the Accessibility element for window {}",
+            window.id
+        );
         matches.push(element);
     }
     let element = match matches.as_slice() {
@@ -823,4 +867,44 @@ fn image_to_bgrx(id: u32, image: &CGImage) -> Option<Capture> {
         height: u32::try_from(height).ok()?,
         bgrx,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // oracle: reference AppKit fixture windows 1499 and 1503, only 1503 miniaturized at identical bounds
+    #[test]
+    fn visible_window_cannot_keep_a_closed_twin_alive() {
+        let visible = NativeWindow {
+            id: 1499,
+            pid: 1,
+            owner: None,
+            layer: 0,
+            bounds: Bounds {
+                x: 760,
+                y: 174,
+                width: 640,
+                height: 452,
+            },
+            minimized: false,
+            title: Some("IronRDP Fixture Second".into()),
+        };
+        let twin = NativeWindow {
+            id: 1503,
+            minimized: true,
+            ..visible.clone()
+        };
+        let snapshot = [visible, twin];
+        let mut ax = AxWindow {
+            bounds: snapshot[0].bounds,
+            title: snapshot[0].title.clone(),
+            minimized: Some(false),
+        };
+        assert!(ax.matches(&snapshot[0], &snapshot));
+        assert!(!ax.matches(&snapshot[1], &snapshot));
+        ax.minimized = Some(true);
+        assert!(!ax.matches(&snapshot[0], &snapshot));
+        assert!(ax.matches(&snapshot[1], &snapshot));
+    }
 }

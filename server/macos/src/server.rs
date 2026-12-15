@@ -26,6 +26,7 @@ use crate::native::{self, Permissions};
 use crate::rail::RailFactory;
 
 const CONTROLLER_QUEUE: usize = 256;
+const CHANNEL_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[expect(
     clippy::print_stdout,
@@ -167,7 +168,7 @@ impl RdpServerDisplay for Display {
     }
 
     async fn updates(&mut self, ctx: DisplayContext) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
-        if ctx.gfx_handle.is_none() {
+        let Some(handle) = ctx.gfx_handle else {
             warn!("Rejecting a client without the graphics pipeline");
             return Err(ServerError::new(
                 "graphics pipeline required",
@@ -175,11 +176,12 @@ impl RdpServerDisplay for Display {
                     ProtocolIndependentCode::ServerDeniedConnection,
                 )),
             ));
-        }
+        };
         self.tx
             .send(ControllerEvent::Graphics {
                 generation: current_generation(),
-                handle: ctx.gfx_handle,
+                handle,
+                deadline: tokio::time::Instant::now() + CHANNEL_STARTUP_TIMEOUT,
             })
             .await
             .map_err(|_| ServerError::reason("display", "controller stopped"))?;

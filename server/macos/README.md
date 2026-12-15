@@ -5,6 +5,7 @@ Experimental RDP server that publishes individual macOS applications as RemoteAp
 It requires macOS 14.2 or later, runs as the logged-in console user, and serves one client at a time.
 Each published window reaches the client as a RAIL window ([MS-RDPERP]) presented from its own graphics pipeline surface ([MS-RDPEGFX]); the server never sends a desktop image.
 Clients must negotiate Enhanced RemoteApp (HIDEF), extended Window List support, and the graphics pipeline.
+Once the display starts, the client has 30 seconds to send RAIL client information and complete graphics negotiation.
 It uses public macOS APIs only: ScreenCaptureKit for window pixels, Accessibility for window control, and Quartz events for input.
 
 ## Publishing applications
@@ -48,7 +49,8 @@ Move the window clear of the obstruction before retrying.
 These checks do not isolate the shared desktop: focus and stacking can change between a check and the Quartz event.
 Scancode input maps physical key positions rather than translating through the active keyboard layout.
 RDP Unicode input is supported, but input methods and keyboard-layout compatibility have not been validated.
-RAIL window actions require a unique Accessibility match.
+RAIL window actions require a unique Accessibility match in both directions.
+The server uses the minimized state to distinguish otherwise identical windows and refuses ambiguous actions.
 Clipboard redirection, window icons, cursor shapes, audio, and drive redirection are not implemented.
 
 ## Development VM

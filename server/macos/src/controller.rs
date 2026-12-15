@@ -63,7 +63,8 @@ pub(crate) enum ControllerEvent {
     },
     Graphics {
         generation: u64,
-        handle: Option<GfxServerHandle>,
+        handle: GfxServerHandle,
+        deadline: Instant,
     },
     Keyboard(KeyboardEvent),
     Mouse(MouseEvent),
@@ -129,6 +130,7 @@ pub(crate) struct Controller {
     rail_ready: bool,
     pending_executes: Vec<ExecutePdu>,
     gfx: Option<GfxServerHandle>,
+    startup_deadline: Option<Instant>,
     permits: Arc<Semaphore>,
     /// Published applications started by clients, kept across connections.
     apps: HashMap<String, i32>,
@@ -161,6 +163,7 @@ impl Controller {
             rail_ready: false,
             pending_executes: Vec::new(),
             gfx: None,
+            startup_deadline: None,
             permits: Arc::new(Semaphore::new(MAX_RAIL_WRITES)),
             apps: HashMap::new(),
             test_pattern: None,
@@ -204,15 +207,20 @@ impl Controller {
                     self.on_rail(pdu).await;
                 }
             }
-            ControllerEvent::Graphics { generation, handle } => {
+            ControllerEvent::Graphics {
+                generation,
+                handle,
+                deadline,
+            } => {
                 self.adopt(generation);
                 if generation == self.generation {
-                    if let Some(handle) = &handle {
-                        let (width, height) = self.desktop_size;
-                        let mut gfx = handle.lock().expect("graphics pipeline lock poisoned");
-                        gfx.set_output_dimensions(width, height);
-                    }
-                    self.gfx = handle;
+                    let (width, height) = self.desktop_size;
+                    handle
+                        .lock()
+                        .expect("graphics pipeline lock poisoned")
+                        .set_output_dimensions(width, height);
+                    self.gfx = Some(handle);
+                    self.startup_deadline = Some(deadline);
                     for window in self.windows.values_mut() {
                         window.surface = None;
                         window.valid.clear();
@@ -255,6 +263,7 @@ impl Controller {
         self.rail_ready = false;
         self.pending_executes.clear();
         self.gfx = None;
+        self.startup_deadline = None;
         self.desktop_hooked = false;
         self.grace_deadline = None;
         for window in self.windows.values_mut() {
@@ -663,7 +672,26 @@ impl Controller {
             }
             running
         });
-        if !self.rail_ready || self.events.is_none() || !self.graphics_ready() {
+        let graphics_ready = self.graphics_ready();
+        if !self.rail_ready || !graphics_ready {
+            if self.startup_deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+                warn!(
+                    rail_ready = self.rail_ready,
+                    graphics_ready, "RemoteApp channel startup timed out"
+                );
+                if current_generation() == self.generation
+                    && let Some(events) = &self.events
+                {
+                    let _ = events.send(ServerEvent::Disconnect(ErrorInfo::ProtocolIndependentCode(
+                        ProtocolIndependentCode::ServerDeniedConnection,
+                    )));
+                }
+                self.reset_connection();
+            }
+            return;
+        }
+        self.startup_deadline = None;
+        if self.events.is_none() {
             return;
         }
 
@@ -1263,6 +1291,40 @@ mod tests {
             decode::<RailPdu>(&payload).unwrap(),
             RailPdu::ExecuteResult(ExecuteResultPdu { result: ExecuteResult::Ok, executable, .. }) if executable == "||pattern"
         ));
+    }
+
+    // oracle: mutant a graphics handle without a capability exchange holds the only connection indefinitely
+    #[tokio::test]
+    async fn incomplete_graphics_negotiation_disconnects_without_launching() {
+        let (mut controller, _client, mut rx) = connected_controller();
+        let mut gfx = GraphicsPipelineServer::new(Box::new(crate::server::GfxHandler));
+        gfx.start(1).unwrap();
+        controller
+            .handle(ControllerEvent::Graphics {
+                generation: current_generation(),
+                handle: Arc::new(std::sync::Mutex::new(gfx)),
+                deadline: Instant::now(),
+            })
+            .await;
+        controller
+            .on_rail(RailPdu::Execute(ExecutePdu {
+                flags: 0,
+                executable: "||fixture".into(),
+                working_directory: String::new(),
+                arguments: String::new(),
+            }))
+            .await;
+
+        controller.poll().await;
+        controller.poll().await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ServerEvent::Disconnect(ErrorInfo::ProtocolIndependentCode(
+                ProtocolIndependentCode::ServerDeniedConnection
+            )))
+        ));
+        assert!(rx.try_recv().is_err());
+        assert!(controller.pending_executes.is_empty());
     }
 
     // oracle: mutant a discarded snapshot lets the server send pixels for an unannounced window
