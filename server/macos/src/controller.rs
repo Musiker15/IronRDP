@@ -104,7 +104,8 @@ struct RemoteWindow {
     /// Whether each horizontal strip of `sent` reached the client.
     valid: Vec<bool>,
     missing_image_deadline: Option<Instant>,
-    announced: bool,
+    announced: Option<ShowState>,
+    restore_bounds: Option<Bounds>,
 }
 
 #[derive(Default)]
@@ -285,7 +286,7 @@ impl Controller {
         self.desktop_hooked = false;
         self.grace_deadline = None;
         for window in self.windows.values_mut() {
-            window.announced = false;
+            window.announced = None;
             window.missing_image_deadline = None;
             window.surface = None;
             window.sent = Vec::new();
@@ -335,7 +336,7 @@ impl Controller {
                     SystemCommand::Close => WindowAction::Close,
                     SystemCommand::Minimize => WindowAction::Minimize,
                     SystemCommand::Restore => WindowAction::Restore,
-                    SystemCommand::Maximize => WindowAction::Zoom,
+                    SystemCommand::Maximize => WindowAction::Maximize,
                     other => {
                         warn!(?other, "Unsupported RAIL system command");
                         return;
@@ -379,18 +380,26 @@ impl Controller {
     fn rail_window(&self, window_id: u32) -> Option<&RemoteWindow> {
         self.windows
             .values()
-            .find(|window| window.announced && window.rail_id == window_id)
+            .find(|window| window.announced.is_some() && window.rail_id == window_id)
     }
 
     async fn apply_window_action(&mut self, window_id: u32, action: WindowAction) {
-        let Some(window) = self.rail_window(window_id).map(|window| window.native.clone()) else {
+        let Some(entry) = self.rail_window(window_id) else {
             warn!(window_id, ?action, "RAIL request names an unknown window");
             return;
         };
-        if window.id == test_pattern::WINDOW_ID {
+        let window = &entry.native;
+        let native_id = window.id;
+        let action = match (action, entry.restore_bounds) {
+            (WindowAction::Restore, Some(bounds)) if !window.minimized => WindowAction::Move(bounds),
+            (WindowAction::Maximize, Some(_)) if !window.minimized => return,
+            _ => action,
+        };
+        let original = if native_id == test_pattern::WINDOW_ID {
             let Some(pattern) = self.test_pattern.as_mut() else {
                 return;
             };
+            let original = pattern.native_window().bounds;
             match action {
                 WindowAction::Raise => {}
                 WindowAction::Move(bounds) => pattern.set_bounds(bounds),
@@ -399,18 +408,36 @@ impl Controller {
                 WindowAction::Close => {
                     self.test_pattern = None;
                     self.poll().await;
+                    return;
                 }
-                WindowAction::Zoom => pattern.set_bounds(Bounds {
-                    x: 0,
-                    y: 0,
-                    width: u32::from(self.desktop_size.0),
-                    height: u32::from(self.desktop_size.1),
-                }),
+                WindowAction::Maximize => {
+                    pattern.set_minimized(false);
+                    pattern.set_bounds(Bounds {
+                        x: 0,
+                        y: 0,
+                        width: u32::from(self.desktop_size.0),
+                        height: u32::from(self.desktop_size.1),
+                    });
+                }
             }
-            return;
-        }
-        if let Err(error) = native::window_action(&window, action).await {
-            warn!(window_id, ?action, %error, "Window control failed");
+            original
+        } else {
+            match native::window_action(window, action).await {
+                Ok(bounds) => bounds,
+                Err(error) => {
+                    warn!(window_id, ?action, %error, "Window control failed");
+                    return;
+                }
+            }
+        };
+        if let Some(entry) = self.windows.get_mut(&native_id) {
+            match action {
+                WindowAction::Maximize => {
+                    entry.restore_bounds.get_or_insert(original);
+                }
+                WindowAction::Move(_) => entry.restore_bounds = None,
+                _ => {}
+            }
         }
     }
 
@@ -824,7 +851,7 @@ impl Controller {
             .collect();
         for id in removed {
             if let Some(window) = self.windows.remove(&id) {
-                if !window.announced {
+                if window.announced.is_none() {
                     continue;
                 }
                 if let Some((surface, _, _)) = window.surface {
@@ -858,7 +885,8 @@ impl Controller {
                     sent: Vec::new(),
                     valid: Vec::new(),
                     missing_image_deadline: None,
-                    announced: false,
+                    announced: None,
+                    restore_bounds: None,
                 },
             );
             self.next_rail_id += 1;
@@ -879,16 +907,23 @@ impl Controller {
             let Some(entry) = self.windows.get_mut(&native.id) else {
                 continue;
             };
-            if entry.announced && entry.native == *native && entry.owner == owner {
+            let show_state = if native.minimized {
+                ShowState::Minimized
+            } else if entry.restore_bounds.is_some() {
+                ShowState::Maximized
+            } else {
+                ShowState::Show
+            };
+            if entry.announced == Some(show_state) && entry.native == *native && entry.owner == owner {
                 continue;
             }
-            let is_new = !entry.announced;
+            let is_new = entry.announced.is_none();
             if native.minimized {
                 entry.missing_image_deadline = None;
             }
             entry.native = native.clone();
             entry.owner = owner;
-            entry.announced = true;
+            entry.announced = Some(show_state);
             orders.push(window_state_order(entry, is_new));
             if is_new
                 && !native.is_popup()
@@ -1195,11 +1230,7 @@ fn window_state_order(window: &RemoteWindow, is_new: bool) -> WindowingOrder {
                 style: if popup { STYLE_POPUP } else { STYLE_DOCUMENT },
                 extended_style: if popup { EX_STYLE_POPUP } else { 0 },
             }),
-            show_state: Some(if native.minimized {
-                ShowState::Minimized
-            } else {
-                ShowState::Show
-            }),
+            show_state: window.announced,
             title: Some(title),
             client_offset: Some(offset),
             client_area_size: Some(size),
@@ -1273,6 +1304,57 @@ mod tests {
             });
         }
         assert!(controller.test_pattern.as_ref().unwrap().render().bgrx == before);
+    }
+
+    // oracle: spec MS-RDPERP §2.2.2.6.3 Client System Command PDU and §2.2.1.3.1.2.1 New or Existing Window
+    #[tokio::test]
+    async fn repeated_maximize_preserves_the_original_window_across_reconnect() {
+        let mut controller = controller();
+        controller.desktop_size = (1440, 900);
+        controller.test_pattern = Some(TestPattern::new());
+        let (id, original) = snapshot(&mut controller);
+        let command = |command| RailPdu::SystemCommand(ironrdp_rail::SystemCommandPdu { window_id: id, command });
+        controller.on_rail(command(SystemCommand::Maximize)).await;
+        let (max_id, maximized) = snapshot(&mut controller);
+        assert_eq!(max_id, id);
+        assert_eq!(maximized.show_state, Some(ShowState::Maximized));
+        assert_eq!(
+            maximized.window_size,
+            Some(WindowSize {
+                width: 1440,
+                height: 900
+            })
+        );
+
+        controller.on_rail(command(SystemCommand::Maximize)).await;
+        controller.reset_connection();
+        let (same_id, reconnected) = snapshot(&mut controller);
+        assert_eq!(same_id, id);
+        assert_eq!(reconnected.show_state, Some(ShowState::Maximized));
+        assert_eq!(reconnected.window_size, maximized.window_size);
+        controller.on_rail(command(SystemCommand::Restore)).await;
+        let (restored_id, restored) = snapshot(&mut controller);
+        assert_eq!(restored_id, id);
+        assert_eq!(restored.show_state, Some(ShowState::Show));
+        assert_eq!(restored.window_offset, original.window_offset);
+        assert_eq!(restored.window_size, original.window_size);
+
+        fn snapshot(controller: &mut Controller) -> (u32, Box<WindowState>) {
+            let window = controller.test_pattern.as_ref().unwrap().native_window();
+            let orders = controller.window_orders(&[window]);
+            controller.desktop_synchronized();
+            orders
+                .into_iter()
+                .find_map(|order| match order {
+                    WindowingOrder::Window(WindowOrder {
+                        window_id,
+                        body: WindowOrderBody::State(state),
+                        ..
+                    }) => Some((window_id, state)),
+                    _ => None,
+                })
+                .expect("missing window state")
+        }
     }
 
     // oracle: spec MS-RDPERP §3.3.5.1.8 Constructing Desktop Information Orders

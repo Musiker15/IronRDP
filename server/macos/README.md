@@ -33,6 +33,8 @@ After a server restart, launch the alias again to attach to a running applicatio
 Use the window IDs in the current RAIL snapshot, not macOS window numbers.
 Clients can request a published window's bundle identifier to group windows from the same application.
 The server sends 16×16 and 32×32 application icons for document windows when available, unless the client suppresses icon orders.
+Maximize fits a resizable window to the main display's work area without switching Spaces.
+Restore returns it to its previous bounds, even after reconnecting to the same server process.
 When the last published window closes, the server disconnects the client after 20 seconds; it never logs the user out.
 
 ## Permissions

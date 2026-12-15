@@ -13,9 +13,9 @@ use std::time::Instant;
 use anyhow::{Context as _, anyhow, bail, ensure};
 use block2::RcBlock;
 use ironrdp_pdu::window::IconInfo;
-use objc2::AnyThread as _;
 use objc2::rc::Retained;
-use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
+use objc2::{AnyThread as _, MainThreadMarker};
+use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication, NSScreen};
 use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{CFArray, CFBoolean, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
@@ -100,6 +100,21 @@ impl NativeWindow {
 pub(crate) fn main_display_size() -> (u16, u16) {
     let bounds = CGDisplayBounds(CGMainDisplayID());
     (clamp_u16(bounds.size.width), clamp_u16(bounds.size.height))
+}
+
+fn work_area() -> anyhow::Result<Bounds> {
+    let mtm = MainThreadMarker::new().context("screen geometry requires the main thread")?;
+    let screen = NSScreen::screens(mtm)
+        .firstObject()
+        .context("main display unavailable")?;
+    let frame = screen.visibleFrame();
+    // AppKit measures from the bottom left, Accessibility from the top left.
+    Ok(Bounds {
+        x: round_i32(frame.origin.x),
+        y: round_i32(screen.frame().size.height - frame.origin.y - frame.size.height),
+        width: round_u32(frame.size.width),
+        height: round_u32(frame.size.height),
+    })
 }
 
 /// Lists the windows owned by `pids`, on-screen windows topmost first.
@@ -477,14 +492,15 @@ pub(crate) enum WindowAction {
     Minimize,
     Restore,
     Close,
-    Zoom,
+    Maximize,
 }
 
 /// Applies `action` to the Accessibility window of `window`.
+/// Returns the bounds immediately before the action so Restore can undo Maximize.
 ///
 /// The Accessibility window is identified by its owner, bounds, and title, because public APIs expose no mapping
 /// from a window server number to an Accessibility element; an ambiguous match is an error rather than a guess.
-pub(crate) async fn window_action(window: &NativeWindow, action: WindowAction) -> anyhow::Result<()> {
+pub(crate) async fn window_action(window: &NativeWindow, action: WindowAction) -> anyhow::Result<Bounds> {
     let deadline = Instant::now() + WINDOW_ACTION_MATCH_TIMEOUT;
     let window_id = window.id;
     loop {
@@ -495,7 +511,7 @@ pub(crate) async fn window_action(window: &NativeWindow, action: WindowAction) -
             .find(|current| current.id == window_id)
             .context("window closed before the action could be applied")?;
         if window_action_once(&snapshot, current, action)? {
-            return Ok(());
+            return Ok(current.bounds);
         }
         if Instant::now() >= deadline {
             bail!("no Accessibility window matches window {window_id}");
@@ -541,28 +557,45 @@ fn window_action_once(snapshot: &[NativeWindow], window: &NativeWindow, action: 
             activate(window.pid)?;
             ax_perform(element, "AXRaise")
         }
-        WindowAction::Move(bounds) => {
-            ax_set_point(
-                element,
-                "AXPosition",
-                CGPoint::new(f64::from(bounds.x), f64::from(bounds.y)),
+        WindowAction::Move(bounds) => ax_move(element, window.bounds, bounds),
+        WindowAction::Maximize => {
+            // AXZoomButton can enter a separate full-screen Space and hide the other published windows.
+            let bounds = work_area()?;
+            let mut resizable = 0;
+            let size = CFString::from_static_str("AXSize");
+            ax_check(
+                // SAFETY: The element and attribute are valid and the output points to a writable Boolean.
+                unsafe { element.is_attribute_settable(&size, NonNull::from(&mut resizable)) },
+                "AXUIElementIsAttributeSettable",
             )?;
-            // Fixed-size panels accept AXPosition but reject even a redundant AXSize write.
-            if (bounds.width, bounds.height) == (window.bounds.width, window.bounds.height) {
-                return Ok(true);
+            ensure!(resizable != 0, "window is not resizable");
+            if window.minimized {
+                ax_set_bool(element, "AXMinimized", false)?;
             }
-            ax_set_size(
-                element,
-                "AXSize",
-                CGSize::new(f64::from(bounds.width), f64::from(bounds.height)),
-            )
+            ax_move(element, window.bounds, bounds)
         }
         WindowAction::Minimize => ax_set_bool(element, "AXMinimized", true),
         WindowAction::Restore => ax_set_bool(element, "AXMinimized", false),
         WindowAction::Close => ax_press_button(element, "AXCloseButton"),
-        WindowAction::Zoom => ax_press_button(element, "AXZoomButton"),
     }?;
     Ok(true)
+}
+
+fn ax_move(element: &AXUIElement, current: Bounds, bounds: Bounds) -> anyhow::Result<()> {
+    ax_set_point(
+        element,
+        "AXPosition",
+        CGPoint::new(f64::from(bounds.x), f64::from(bounds.y)),
+    )?;
+    // Fixed-size panels accept AXPosition but reject even a redundant AXSize write.
+    if (bounds.width, bounds.height) != (current.width, current.height) {
+        ax_set_size(
+            element,
+            "AXSize",
+            CGSize::new(f64::from(bounds.width), f64::from(bounds.height)),
+        )?;
+    }
+    Ok(())
 }
 
 fn ax_check(error: AXError, what: &str) -> anyhow::Result<()> {
