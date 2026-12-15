@@ -22,7 +22,7 @@ doctest = false
 anyhow = "1"
 async-trait = "0.1"
 block2 = "0.6"
-ironrdp-acceptor = { path = "../../crates/ironrdp-acceptor", version = "0.12" }
+ironrdp-acceptor = { path = "../../crates/ironrdp-acceptor", version = "0.13" }
 ironrdp-core = { path = "../../crates/ironrdp-core", version = "0.3" }
 ironrdp-dvc = { path = "../../crates/ironrdp-dvc", version = "0.10" }
 ironrdp-egfx = { path = "../../crates/ironrdp-egfx", version = "0.5" }

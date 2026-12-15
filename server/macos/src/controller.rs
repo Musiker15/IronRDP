@@ -493,7 +493,11 @@ impl Controller {
 
     fn on_keyboard(&mut self, event: KeyboardEvent) {
         let input = match event {
-            KeyboardEvent::Pressed { code, extended } | KeyboardEvent::Released { code, extended } => {
+            KeyboardEvent::Pressed { extended1: true, .. } | KeyboardEvent::Released { extended1: true, .. } => {
+                debug!("Ignoring the E1 prefix of the unsupported Pause key");
+                return;
+            }
+            KeyboardEvent::Pressed { code, extended, .. } | KeyboardEvent::Released { code, extended, .. } => {
                 let pressed = matches!(event, KeyboardEvent::Pressed { .. });
                 let Some(keycode) = mac_keycode(code, extended) else {
                     debug!(code, extended, "Unmapped scancode");
@@ -1111,6 +1115,23 @@ mod tests {
             publications: BTreeMap::new(),
         };
         Controller::new(Arc::new(config), mpsc::channel(1).0)
+    }
+
+    // oracle: spec MS-RDPBCGR §2.2.8.1.2.2.1 Fast-Path Keyboard Event (Pause sequence)
+    #[test]
+    fn pause_does_not_press_control() {
+        let mut controller = controller();
+        let pattern = TestPattern::new();
+        let before = pattern.render().bgrx;
+        controller.test_pattern = Some(pattern);
+        for (code, extended1) in [(0x1D, true), (0x45, false)] {
+            controller.on_keyboard(KeyboardEvent::Pressed {
+                code,
+                extended: false,
+                extended1,
+            });
+        }
+        assert!(controller.test_pattern.as_ref().unwrap().render().bgrx == before);
     }
 
     // oracle: spec MS-RDPERP §3.3.5.1.8 Constructing Desktop Information Orders
