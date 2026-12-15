@@ -6,8 +6,8 @@ It requires macOS 14.2 or later, runs as the logged-in console user, and serves 
 Each published window reaches the client as a RAIL window ([MS-RDPERP]) presented from its own graphics pipeline surface ([MS-RDPEGFX]); the server never sends a desktop image.
 Clients must negotiate Enhanced RemoteApp (HIDEF), extended Window List support, and the graphics pipeline.
 Once the display starts, the client has 30 seconds to send RAIL client information and complete graphics negotiation.
-After desktop synchronization, the server disconnects if the graphics channel closes or a graphics write stalls for five seconds.
-Suspending frame acknowledgements does not stop updates or let unwritten frames accumulate.
+After desktop synchronization, the server disconnects if the graphics channel closes, a write stalls for five seconds, or the frame limit blocks updates for five seconds.
+Clients can suspend frame acknowledgements explicitly without stopping updates or accumulating unwritten frames.
 It uses public macOS APIs only: ScreenCaptureKit for window pixels, Accessibility for window control, and Quartz events for input.
 
 ## Publishing applications

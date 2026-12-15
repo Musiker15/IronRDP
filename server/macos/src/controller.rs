@@ -177,6 +177,7 @@ pub(crate) struct Controller {
     pub(crate) gfx_handler: GfxHandler,
     graphics_permit: Arc<Semaphore>,
     pending_graphics: Option<GraphicsWrite>,
+    frame_ack_deadline: Option<Instant>,
     next_capture: Option<u32>,
     startup_deadline: Option<Instant>,
     permits: Arc<Semaphore>,
@@ -214,6 +215,7 @@ impl Controller {
             gfx_handler: GfxHandler::default(),
             graphics_permit: Arc::new(Semaphore::new(1)),
             pending_graphics: None,
+            frame_ack_deadline: None,
             next_capture: None,
             startup_deadline: None,
             permits: Arc::new(Semaphore::new(MAX_RAIL_WRITES)),
@@ -264,7 +266,7 @@ impl Controller {
             }
             if self.desktop_hooked && !self.graphics_ready() {
                 warn!("RemoteApp graphics channel lost; disconnecting the client");
-                self.disconnect(ProtocolIndependentCode::RpcInitiatedDisconnect);
+                self.disconnect(ProtocolIndependentCode::ServerDeniedConnection);
                 continue;
             }
             match event {
@@ -297,6 +299,7 @@ impl Controller {
                         .set_output_dimensions(width, height);
                     self.gfx = Some(handle);
                     self.pending_graphics = None;
+                    self.frame_ack_deadline = None;
                     self.next_capture = None;
                     self.startup_deadline = Some(deadline);
                     for window in self.windows.values_mut() {
@@ -350,6 +353,7 @@ impl Controller {
         self.pending_executes.clear();
         self.gfx = None;
         self.pending_graphics = None;
+        self.frame_ack_deadline = None;
         self.next_capture = None;
         self.startup_deadline = None;
         self.desktop_hooked = false;
@@ -913,7 +917,7 @@ impl Controller {
             && let Err(error) = self.send_graphics(Vec::new())
         {
             warn!(%error, "Could not delete graphics surfaces; disconnecting the client");
-            self.disconnect(ProtocolIndependentCode::RpcInitiatedDisconnect);
+            self.disconnect(ProtocolIndependentCode::ServerDeniedConnection);
             return;
         }
         for orders in window_order_batches(orders) {
@@ -941,7 +945,7 @@ impl Controller {
         self.update_grace(Instant::now(), !current.is_empty() || self.test_pattern.is_some());
 
         self.poll_count = self.poll_count.wrapping_add(1);
-        if self.poll_count.is_multiple_of(CAPTURE_EVERY) {
+        if self.frame_ack_deadline.is_none() && self.poll_count.is_multiple_of(CAPTURE_EVERY) {
             self.update_pixels().await;
         }
     }
@@ -1198,7 +1202,7 @@ impl Controller {
         }
         if let Err(error) = self.send_graphics(captures) {
             warn!(%error, "Could not submit window pixels; disconnecting the client");
-            self.disconnect(ProtocolIndependentCode::RpcInitiatedDisconnect);
+            self.disconnect(ProtocolIndependentCode::ServerDeniedConnection);
         }
     }
 
@@ -1210,11 +1214,26 @@ impl Controller {
                 Err(oneshot::error::TryRecvError::Empty) if now < pending.deadline => return false,
                 Err(error) => {
                     warn!(%error, "Graphics write failed or timed out; disconnecting the client");
-                    self.disconnect(ProtocolIndependentCode::RpcInitiatedDisconnect);
+                    self.disconnect(ProtocolIndependentCode::ServerDeniedConnection);
                     return false;
                 }
             }
             self.pending_graphics = None;
+        }
+        // A full frame window blocks pixels, not surface deletions or RAIL orders.
+        // Explicit acknowledgement suspension disables EGFX backpressure.
+        if self.gfx.as_ref().is_some_and(|gfx| {
+            gfx.lock()
+                .expect("graphics pipeline lock poisoned")
+                .should_backpressure()
+        }) {
+            if *self.frame_ack_deadline.get_or_insert(now + WRITE_TIMEOUT) <= now {
+                warn!("Frame acknowledgements stalled; disconnecting the client");
+                self.disconnect(ProtocolIndependentCode::ServerDeniedConnection);
+                return false;
+            }
+        } else {
+            self.frame_ack_deadline = None;
         }
         self.graphics_permit.available_permits() != 0
     }
@@ -2070,6 +2089,42 @@ mod tests {
         ));
     }
 
+    // oracle: mutant a client stops acknowledging frames and retains control of a partial desktop
+    #[test]
+    fn only_continuous_frame_backpressure_expires_the_connection() {
+        let (mut controller, mut client, mut rx) = connected_controller();
+        controller.window_orders(&[window(42, 0)]);
+        controller.desktop_synchronized();
+        let gfx = controller.gfx.clone().unwrap();
+        gfx.lock().unwrap().set_max_frames_in_flight(1);
+        let start = Instant::now();
+        let capture = |controller: &mut Controller, seconds| {
+            let image = Capture {
+                id: 42,
+                width: 1,
+                height: 1,
+                bgrx: vec![seconds; 4],
+            };
+            controller.finish_capture(start + Duration::from_secs(u64::from(seconds)), Ok(vec![image]));
+        };
+        capture(&mut controller, 0);
+        let replies = receive_graphics(&mut client, rx.try_recv().unwrap());
+        capture(&mut controller, 1);
+        send_graphics_replies(&gfx, replies);
+        capture(&mut controller, 5);
+        let _withheld = receive_graphics(&mut client, rx.try_recv().unwrap());
+        capture(&mut controller, 6);
+        capture(&mut controller, 9);
+        assert!(rx.try_recv().is_err());
+        capture(&mut controller, 12);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ServerEvent::Disconnect(ErrorInfo::ProtocolIndependentCode(
+                ProtocolIndependentCode::ServerDeniedConnection
+            )))
+        ));
+    }
+
     // oracle: mutant a stalled graphics write leaves input enabled against a frozen window
     #[test]
     fn stalled_graphics_write_disconnects_and_cancels_the_pending_pixels() {
@@ -2158,9 +2213,23 @@ mod tests {
     }
 
     fn deliver_graphics(client: &mut GraphicsPipelineClient, gfx: &GfxServerHandle, event: ServerEvent) {
+        send_graphics_replies(gfx, receive_graphics(client, event));
+    }
+
+    fn send_graphics_replies(gfx: &GfxServerHandle, replies: Vec<ironrdp_dvc::DvcMessage>) {
+        for reply in replies {
+            gfx.lock()
+                .unwrap()
+                .process(1, &encode_vec(reply.as_ref()).unwrap())
+                .unwrap();
+        }
+    }
+
+    fn receive_graphics(client: &mut GraphicsPipelineClient, event: ServerEvent) -> Vec<ironrdp_dvc::DvcMessage> {
         let ServerEvent::DynamicChannelWithCompletion { batch, completion, .. } = event else {
             panic!("expected a graphics write");
         };
+        let mut replies = Vec::new();
         let mut payload = Vec::new();
         let mut length = 0;
         for message in batch.into_messages() {
@@ -2176,17 +2245,13 @@ mod tests {
             if payload.len() < length {
                 continue;
             }
-            for reply in client.process(1, &payload).unwrap() {
-                gfx.lock()
-                    .unwrap()
-                    .process(1, &encode_vec(reply.as_ref()).unwrap())
-                    .unwrap();
-            }
+            replies.extend(client.process(1, &payload).unwrap());
             payload.clear();
             length = 0;
         }
         assert!(payload.is_empty());
         completion.send(()).unwrap();
+        replies
     }
 
     // oracle: spec MS-RDPEGFX §3.2.5.18 Processing an RDPGFX_CAPS_ADVERTISE_PDU message
