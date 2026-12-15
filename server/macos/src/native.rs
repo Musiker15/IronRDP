@@ -6,10 +6,8 @@
 
 use core::ffi::c_void;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use std::process::Command;
-use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::{Context as _, anyhow, bail, ensure};
@@ -31,10 +29,11 @@ use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString};
 use objc2_screen_capture_kit::{
     SCContentFilter, SCScreenshotManager, SCShareableContent, SCStreamConfiguration, SCWindow,
 };
-use tokio::sync::oneshot;
+use tokio::sync::mpsc;
 
 const WINDOW_ACTION_MATCH_TIMEOUT: Duration = Duration::from_secs(2);
 const WINDOW_ACTION_MATCH_INTERVAL: Duration = Duration::from_millis(100);
+pub(crate) const CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Reads a CoreGraphics window-list key constant.
 macro_rules! window_key {
@@ -754,40 +753,36 @@ pub(crate) struct Capture {
     pub(crate) bgrx: Vec<u8>,
 }
 
+enum CaptureEvent {
+    Selected(usize),
+    Image(Option<Capture>),
+    Failed(anyhow::Error),
+}
+
 /// Captures each window in `targets` at its size in points.
 ///
 /// Fails as a whole when Screen Recording permission is missing; individual windows that disappear are omitted.
-pub(crate) async fn capture_windows(targets: Vec<(u32, u32, u32)>) -> anyhow::Result<Vec<Capture>> {
-    const SHAREABLE_CONTENT_PENDING: usize = usize::MAX;
-
+pub(crate) async fn capture_windows(targets: Vec<(u32, i32, Bounds)>) -> anyhow::Result<Vec<Capture>> {
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
     ensure!(
         CGPreflightScreenCaptureAccess(),
         "Screen Recording permission is not granted"
     );
-    if targets.is_empty() {
-        return Ok(Vec::new());
-    }
-    let (tx, rx) = oneshot::channel::<anyhow::Result<Vec<Capture>>>();
-    let tx = Arc::new(Mutex::new(Some(tx)));
-    let collected = Arc::new(Mutex::new(Vec::new()));
-    let remaining = Arc::new(AtomicUsize::new(SHAREABLE_CONTENT_PENDING));
-
-    let pending = Arc::clone(&remaining);
+    // INVARIANT: One discovery result and at most one callback per target can enter this queue.
+    // The receiver owns completed pixels so a stalled callback cannot retain them after timeout.
+    let (tx, rx) = mpsc::unbounded_channel();
     let handler = RcBlock::new(
         move |content: *mut SCShareableContent, error: *mut objc2_foundation::NSError| {
-            let finish = {
-                let tx = Arc::clone(&tx);
-                move |result: anyhow::Result<Vec<Capture>>| {
-                    if let Some(tx) = tx.lock().ok().and_then(|mut slot| slot.take()) {
-                        let _ = tx.send(result);
-                    }
-                }
-            };
+            if tx.is_closed() {
+                return;
+            }
             // SAFETY: the completion handler receives either a valid content object or an error.
             let Some(content) = (unsafe { content.as_ref() }) else {
                 // SAFETY: a null content comes with either a valid error or null.
                 let message = unsafe { error.as_ref() }.map(|e| e.localizedDescription().to_string());
-                finish(Err(anyhow!(
+                let _ = tx.send(CaptureEvent::Failed(anyhow!(
                     "shareable content unavailable: {}",
                     message.unwrap_or_default()
                 )));
@@ -797,17 +792,22 @@ pub(crate) async fn capture_windows(targets: Vec<(u32, u32, u32)>) -> anyhow::Re
             let windows = unsafe { content.windows() };
             let selected: Vec<(Retained<SCWindow>, u32, u32)> = targets
                 .iter()
-                .filter_map(|&(id, width, height)| {
+                .filter_map(|&(id, pid, bounds)| {
                     windows
                         .iter()
-                        // SAFETY: `window` is a valid SCWindow from the shareable content.
+                        // SAFETY: The window comes from this shareable-content snapshot.
                         .find(|window| unsafe { window.windowID() } == id)
-                        .map(|window| (window, width, height))
+                        // A window number can change hands since CoreGraphics enumerated it.
+                        .filter(|window| {
+                            // SAFETY: The window is retained while querying its owner.
+                            let owner = unsafe { window.owningApplication() };
+                            // SAFETY: The returned owner is retained for this call.
+                            owner.is_some_and(|app| unsafe { app.processID() } == pid)
+                        })
+                        .map(|window| (window, bounds.width, bounds.height))
                 })
                 .collect();
-            pending.store(selected.len(), Ordering::Relaxed);
-            if selected.is_empty() {
-                finish(Ok(Vec::new()));
+            if tx.send(CaptureEvent::Selected(selected.len())).is_err() || selected.is_empty() {
                 return;
             }
             // SAFETY: these are valid display objects from the shareable content.
@@ -815,10 +815,15 @@ pub(crate) async fn capture_windows(targets: Vec<(u32, u32, u32)>) -> anyhow::Re
                 .iter()
                 .find(|display| unsafe { display.displayID() } == CGMainDisplayID())
             else {
-                finish(Err(anyhow!("main display is not available for window capture")));
+                let _ = tx.send(CaptureEvent::Failed(anyhow!(
+                    "main display is not available for window capture"
+                )));
                 return;
             };
             for (window, width, height) in selected {
+                if tx.is_closed() {
+                    return;
+                }
                 // SAFETY: `window` is a valid SCWindow from the shareable content.
                 let id = unsafe { window.windowID() };
                 // SAFETY: as above.
@@ -847,25 +852,17 @@ pub(crate) async fn capture_windows(targets: Vec<(u32, u32, u32)>) -> anyhow::Re
                 unsafe { config.setIncludeChildWindows(false) };
                 // SAFETY: the frame is in the main display's logical coordinate system.
                 unsafe { config.setSourceRect(frame) };
-                let collected = Arc::clone(&collected);
-                let pending = Arc::clone(&pending);
-                let finish = finish.clone();
-                let on_image = RcBlock::new(move |image: *mut CGImage, _error: *mut objc2_foundation::NSError| {
-                    // SAFETY: a non-null image is valid for the duration of the callback.
-                    if let Some(image) = unsafe { image.as_ref() } {
-                        if let Some(capture) = image_to_bgrx(id, image) {
-                            if let Ok(mut collected) = collected.lock() {
-                                collected.push(capture);
-                            }
+                let tx = tx.clone();
+                let on_image = RcBlock::new(move |image: *mut CGImage, error: *mut objc2_foundation::NSError| {
+                    if !tx.is_closed() {
+                        // SAFETY: A non-null image is valid for the duration of the callback.
+                        let capture = unsafe { image.as_ref() }.and_then(|image| image_to_bgrx(id, image));
+                        if capture.is_none() {
+                            // SAFETY: A non-null error is valid for the duration of the callback.
+                            let error = unsafe { error.as_ref() }.map(|e| e.localizedDescription().to_string());
+                            tracing::debug!(id, ?error, "Window image unavailable");
                         }
-                    }
-                    let done = pending.fetch_sub(1, Ordering::Relaxed) == 1;
-                    if done {
-                        let captures = collected
-                            .lock()
-                            .map(|mut c| core::mem::take(&mut *c))
-                            .unwrap_or_default();
-                        finish(Ok(captures));
+                        let _ = tx.send(CaptureEvent::Image(capture));
                     }
                 });
                 // SAFETY: the filter, configuration, and handler are valid for the call.
@@ -886,14 +883,35 @@ pub(crate) async fn capture_windows(targets: Vec<(u32, u32, u32)>) -> anyhow::Re
         )
     };
 
-    tokio::time::timeout(Duration::from_secs(5), rx)
-        .await
-        .with_context(|| match remaining.load(Ordering::Relaxed) {
-            SHAREABLE_CONTENT_PENDING => "window capture timed out during shareable-content discovery".to_owned(),
-            0 => "window capture timed out while returning the batch".to_owned(),
-            count => format!("window capture timed out with {count} image callbacks pending"),
-        })?
-        .context("window capture was abandoned")?
+    drop(handler);
+    collect_captures(rx, CAPTURE_TIMEOUT).await
+}
+
+async fn collect_captures(
+    mut rx: mpsc::UnboundedReceiver<CaptureEvent>,
+    timeout: Duration,
+) -> anyhow::Result<Vec<Capture>> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut captures = Vec::new();
+    let mut remaining = None;
+    while remaining != Some(0) {
+        let event = tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .with_context(|| match remaining {
+                None => "window capture timed out during shareable-content discovery".to_owned(),
+                Some(count) => format!("window capture timed out waiting for image callbacks (pending: {count})"),
+            })?
+            .context("window capture was abandoned")?;
+        match event {
+            CaptureEvent::Failed(error) => return Err(error),
+            CaptureEvent::Selected(count) => remaining = Some(count),
+            CaptureEvent::Image(image) => {
+                captures.extend(image);
+                *remaining.as_mut().context("image arrived before window discovery")? -= 1;
+            }
+        }
+    }
+    Ok(captures)
 }
 
 fn image_to_bgrx(id: u32, image: &CGImage) -> Option<Capture> {
@@ -905,27 +923,49 @@ fn image_to_bgrx(id: u32, image: &CGImage) -> Option<Capture> {
     }
     let provider = CGImage::data_provider(Some(image))?;
     let data = CGDataProvider::data(Some(&provider))?;
-    let bytes = data.to_vec();
+    let mut bytes = data.to_vec();
     let row = width.checked_mul(4)?;
     if stride < row || bytes.len() < stride.checked_mul(height)? {
         return None;
     }
     // ScreenCaptureKit produces 32-bit little-endian BGRA, which is the byte order of the EGFX XRGB format.
-    let mut bgrx = Vec::with_capacity(row * height);
-    for y in 0..height {
-        bgrx.extend_from_slice(&bytes[y * stride..y * stride + row]);
+    if row != stride {
+        for y in 1..height {
+            bytes.copy_within(y * stride..y * stride + row, y * row);
+        }
     }
+    bytes.truncate(row * height);
     Some(Capture {
         id,
         width: u32::try_from(width).ok()?,
         height: u32::try_from(height).ok()?,
-        bgrx,
+        bgrx: bytes,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // oracle: mutant a stalled callback retains a partial batch and accepts late images after timeout
+    #[tokio::test]
+    async fn stalled_batch_discards_pixels_and_rejects_late_callbacks() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(CaptureEvent::Selected(3)).unwrap();
+        tx.send(CaptureEvent::Image(Some(Capture {
+            id: 1,
+            width: 1,
+            height: 1,
+            bgrx: vec![0; 4],
+        })))
+        .unwrap();
+        tx.send(CaptureEvent::Image(None)).unwrap();
+        let Err(error) = collect_captures(rx, Duration::ZERO).await else {
+            panic!("a partial batch was returned");
+        };
+        assert!(error.to_string().contains("pending: 1"));
+        assert!(tx.send(CaptureEvent::Image(None)).is_err());
+    }
 
     // oracle: reference a red lower-left pixel on an otherwise transparent 16-by-16 CoreGraphics canvas
     #[test]

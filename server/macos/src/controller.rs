@@ -103,6 +103,7 @@ struct RemoteWindow {
     sent: Vec<u8>,
     /// Whether each horizontal strip of `sent` reached the client.
     valid: Vec<bool>,
+    missing_image_deadline: Option<Instant>,
     announced: bool,
 }
 
@@ -261,6 +262,15 @@ impl Controller {
         }
     }
 
+    fn disconnect(&mut self, reason: ProtocolIndependentCode) {
+        if current_generation() == self.generation
+            && let Some(events) = &self.events
+        {
+            let _ = events.send(ServerEvent::Disconnect(ErrorInfo::ProtocolIndependentCode(reason)));
+        }
+        self.reset_connection();
+    }
+
     fn reset_connection(&mut self) {
         for release in self.pressed_keys.release_events() {
             self.post(release);
@@ -276,6 +286,7 @@ impl Controller {
         self.grace_deadline = None;
         for window in self.windows.values_mut() {
             window.announced = false;
+            window.missing_image_deadline = None;
             window.surface = None;
             window.sent = Vec::new();
             window.valid.clear();
@@ -703,14 +714,7 @@ impl Controller {
                     rail_ready = self.client_status.is_some(),
                     graphics_ready, "RemoteApp channel startup timed out"
                 );
-                if current_generation() == self.generation
-                    && let Some(events) = &self.events
-                {
-                    let _ = events.send(ServerEvent::Disconnect(ErrorInfo::ProtocolIndependentCode(
-                        ProtocolIndependentCode::ServerDeniedConnection,
-                    )));
-                }
-                self.reset_connection();
+                self.disconnect(ProtocolIndependentCode::ServerDeniedConnection);
             }
             return;
         }
@@ -767,12 +771,7 @@ impl Controller {
             let result = tokio::time::timeout_at(deadline, completion).await;
             if !matches!(result, Ok(Ok(Ok(WindowingOrdersStatus::Written)))) {
                 warn!(?result, "Window synchronization failed");
-                if current_generation() == self.generation {
-                    let _ = events.send(ServerEvent::Disconnect(ErrorInfo::ProtocolIndependentCode(
-                        ProtocolIndependentCode::RpcInitiatedDisconnect,
-                    )));
-                }
-                self.reset_connection();
+                self.disconnect(ProtocolIndependentCode::RpcInitiatedDisconnect);
                 return;
             }
         }
@@ -851,6 +850,7 @@ impl Controller {
                     surface: None,
                     sent: Vec::new(),
                     valid: Vec::new(),
+                    missing_image_deadline: None,
                     announced: false,
                 },
             );
@@ -876,6 +876,9 @@ impl Controller {
                 continue;
             }
             let is_new = !entry.announced;
+            if native.minimized {
+                entry.missing_image_deadline = None;
+            }
             entry.native = native.clone();
             entry.owner = owner;
             entry.announced = true;
@@ -973,29 +976,52 @@ impl Controller {
     }
 
     async fn update_pixels(&mut self) {
-        let mut captures = Vec::new();
-        if let Some(pattern) = &self.test_pattern {
-            if !pattern.minimized() && self.windows.contains_key(&test_pattern::WINDOW_ID) {
-                captures.push(pattern.render());
-            }
-        }
-        let targets: Vec<(u32, u32, u32)> = self
+        let targets = self
             .windows
             .values()
-            .filter(|window| window.native.id != test_pattern::WINDOW_ID && !window.native.minimized)
-            .map(|window| {
-                (
-                    window.native.id,
-                    window.native.bounds.width,
-                    window.native.bounds.height,
-                )
-            })
+            .map(|window| &window.native)
+            .filter(|window| window.id != test_pattern::WINDOW_ID && !window.minimized)
+            .map(|window| (window.id, window.pid, window.bounds))
             .collect();
-        if !targets.is_empty() {
-            match native::capture_windows(targets).await {
-                Ok(native) => captures.extend(native),
-                Err(error) => warn!(%error, "Window capture failed"),
+        let result = native::capture_windows(targets).await;
+        self.finish_capture(Instant::now(), result);
+    }
+
+    fn finish_capture(&mut self, now: Instant, result: anyhow::Result<Vec<Capture>>) {
+        if current_generation() != self.generation {
+            self.reset_connection();
+            return;
+        }
+        let captures = match result {
+            Ok(captures) => captures,
+            Err(error) => {
+                warn!(%error, "Window capture failed; disconnecting the client");
+                self.disconnect(ProtocolIndependentCode::RpcInitiatedDisconnect);
+                return;
             }
+        };
+        // A sheet can disappear between discovery and capture without taking down the session.
+        for (&id, window) in &mut self.windows {
+            if id == test_pattern::WINDOW_ID || window.native.minimized {
+                continue;
+            }
+            if captures.iter().any(|capture| capture.id == id) {
+                window.missing_image_deadline = None;
+            } else if *window
+                .missing_image_deadline
+                .get_or_insert(now + native::CAPTURE_TIMEOUT)
+                <= now
+            {
+                warn!(id, "Visible window stopped producing images; disconnecting the client");
+                self.disconnect(ProtocolIndependentCode::RpcInitiatedDisconnect);
+                return;
+            }
+        }
+        if let Some(pattern) = &self.test_pattern
+            && !pattern.minimized()
+            && self.windows.contains_key(&test_pattern::WINDOW_ID)
+        {
+            self.present(pattern.render());
         }
         for capture in captures {
             self.present(capture);
@@ -1547,6 +1573,40 @@ mod tests {
         });
         assert!(matches!(rx.try_recv(), Ok(ServerEvent::Disconnect(_))));
         assert!(rx.try_recv().is_err());
+    }
+
+    // oracle: mutant a failed capture leaves input enabled against a stale desktop
+    #[test]
+    fn lost_capture_stops_input_and_disconnects_without_sending_more_pixels() {
+        let (mut controller, _client, mut rx) = connected_controller();
+        controller.desktop_synchronized();
+        controller.test_pattern = Some(TestPattern::new());
+        controller.window_orders(&[controller.test_pattern.as_ref().unwrap().native_window()]);
+        controller.finish_capture(Instant::now(), Err(anyhow::anyhow!("capture timed out")));
+        assert!(matches!(rx.try_recv(), Ok(ServerEvent::Disconnect(_))));
+        assert!(rx.try_recv().is_err());
+        assert!(!controller.desktop_hooked);
+    }
+
+    // oracle: reference AppKit sheet dismissal can lose its final screenshot while other windows still capture
+    // oracle: mutant a visible window without images leaves the client controlling stale pixels indefinitely
+    #[test]
+    fn missing_images_only_expire_a_continuously_visible_window() {
+        let (mut controller, _client, mut rx) = connected_controller();
+        let start = Instant::now();
+        let mut document = window(42, 0);
+        controller.window_orders(core::slice::from_ref(&document));
+        controller.desktop_synchronized();
+        controller.finish_capture(start, Ok(Vec::new()));
+        document.minimized = true;
+        controller.window_orders(core::slice::from_ref(&document));
+        controller.finish_capture(start + Duration::from_secs(6), Ok(Vec::new()));
+        document.minimized = false;
+        controller.window_orders(&[document]);
+        controller.finish_capture(start + Duration::from_secs(7), Ok(Vec::new()));
+        assert!(rx.try_recv().is_err());
+        controller.finish_capture(start + Duration::from_secs(13), Ok(Vec::new()));
+        assert!(matches!(rx.try_recv(), Ok(ServerEvent::Disconnect(_))));
     }
 
     // oracle: spec MS-RDPEGFX §3.2.5.18 Processing an RDPGFX_CAPS_ADVERTISE_PDU message

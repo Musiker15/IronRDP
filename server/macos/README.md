@@ -41,6 +41,7 @@ Capturing real application windows needs Screen Recording, window control and po
 Grant these permissions to the server app bundle under System Settings > Privacy & Security.
 `--check-permissions` prints the current state as JSON.
 Without Screen Recording, launching a real application fails with `E_ACCESSDENIED` rather than presenting an empty window.
+The server disconnects if ScreenCaptureKit discovery fails, a capture batch times out, or a visible window produces no image for five seconds.
 
 ## Current limits
 
