@@ -14,13 +14,15 @@ use std::time::Instant;
 
 use anyhow::{Context as _, anyhow, bail, ensure};
 use block2::RcBlock;
+use ironrdp_pdu::window::IconInfo;
 use objc2::AnyThread as _;
 use objc2::rc::Retained;
 use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
 use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement, AXValue, AXValueType};
-use objc2_core_foundation::{CFArray, CFBoolean, CFRetained, CFString, CFType, CGPoint, CGSize};
+use objc2_core_foundation::{CFArray, CFBoolean, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
-    CGDataProvider, CGDisplayBounds, CGEvent, CGEventTapLocation, CGEventType, CGImage, CGMainDisplayID, CGMouseButton,
+    CGBitmapContextCreate, CGColorSpace, CGContext, CGDataProvider, CGDisplayBounds, CGEvent, CGEventTapLocation,
+    CGEventType, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, CGMainDisplayID, CGMouseButton,
     CGPreflightPostEventAccess, CGPreflightScreenCaptureAccess, CGScrollEventUnit, CGWindowListCopyWindowInfo,
     CGWindowListOption, kCGNullWindowID, kCGWindowBounds, kCGWindowIsOnscreen, kCGWindowLayer, kCGWindowName,
     kCGWindowNumber, kCGWindowOwnerPID,
@@ -373,6 +375,55 @@ pub(crate) fn is_running(pid: i32, bundle_id: &str) -> bool {
 
 fn running_application(pid: i32) -> Option<Retained<NSRunningApplication>> {
     NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+}
+
+pub(crate) fn application_icons(pid: i32) -> Option<[IconInfo; 2]> {
+    let icon = running_application(pid)?.icon()?;
+    // SAFETY: AppKit accepts a null destination rectangle and no context or hints.
+    let image = unsafe { icon.CGImageForProposedRect_context_hints(core::ptr::null_mut(), None, None) }?;
+    Some([render_icon(&image, 16)?, render_icon(&image, 32)?])
+}
+
+fn render_icon(image: &CGImage, dimension: u16) -> Option<IconInfo> {
+    let side = usize::from(dimension);
+    let mut pixels = vec![0u8; side * side * 4];
+    let space = CGColorSpace::new_device_rgb()?;
+    // SAFETY: The context has exclusive use of the BGRA buffer until it is dropped below.
+    let context = unsafe {
+        CGBitmapContextCreate(
+            pixels.as_mut_ptr().cast(),
+            side,
+            side,
+            8,
+            side * 4,
+            Some(&space),
+            CGImageByteOrderInfo::Order32Little.0 | CGImageAlphaInfo::PremultipliedFirst.0,
+        )
+    }?;
+    // RAIL stores both bitmaps bottom-up.
+    let extent = f64::from(dimension);
+    CGContext::translate_ctm(Some(&context), 0.0, extent);
+    CGContext::scale_ctm(Some(&context), 1.0, -1.0);
+    let rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(extent, extent));
+    CGContext::draw_image(Some(&context), rect, Some(image));
+    drop(context);
+
+    let mut mask = vec![0; side * side / 8];
+    for (index, pixel) in pixels.chunks_exact(4).enumerate() {
+        if pixel[3] == 0 {
+            mask[index / 8] |= 0x80 >> (index % 8);
+        }
+    }
+    Some(IconInfo {
+        cache_entry: IconInfo::NO_CACHE_ENTRY,
+        cache_id: IconInfo::NO_CACHE_ID,
+        bpp: 32,
+        width: dimension,
+        height: dimension,
+        bits_mask: mask,
+        color_table: Vec::new(),
+        bits_color: pixels,
+    })
 }
 
 /// Brings `pid` to the front so that injected input reaches it.
@@ -875,6 +926,38 @@ fn image_to_bgrx(id: u32, image: &CGImage) -> Option<Capture> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // oracle: reference a red lower-left pixel on an otherwise transparent 16-by-16 CoreGraphics canvas
+    #[test]
+    fn icon_color_and_mask_start_at_the_lower_left() {
+        let space = CGColorSpace::new_device_rgb().unwrap();
+        // SAFETY: A null data pointer requests a CoreGraphics-owned buffer.
+        let canvas = unsafe {
+            CGBitmapContextCreate(
+                core::ptr::null_mut(),
+                16,
+                16,
+                8,
+                64,
+                Some(&space),
+                CGImageAlphaInfo::PremultipliedLast.0,
+            )
+        }
+        .unwrap();
+        CGContext::clear_rect(
+            Some(&canvas),
+            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(16.0, 16.0)),
+        );
+        CGContext::set_rgb_fill_color(Some(&canvas), 1.0, 0.0, 0.0, 1.0);
+        CGContext::fill_rect(
+            Some(&canvas),
+            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(1.0, 1.0)),
+        );
+        let image = objc2_core_graphics::CGBitmapContextCreateImage(Some(&canvas)).unwrap();
+        let icon = render_icon(&image, 16).unwrap();
+        assert_eq!(&icon.bits_color[..8], &[0, 0, 255, 255, 0, 0, 0, 0]);
+        assert_eq!(&icon.bits_mask[..2], &[0x7f, 0xff]);
+    }
 
     // oracle: reference AppKit fixture windows 1499 and 1503, only 1503 miniaturized at identical bounds
     #[test]

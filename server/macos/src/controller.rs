@@ -9,15 +9,18 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
+use ironrdp_core::Encode as _;
 use ironrdp_dvc::encode_dvc_messages;
 use ironrdp_egfx::pdu::PixelFormat;
 use ironrdp_pdu::geometry::ExclusiveRectangle;
 use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode};
 use ironrdp_pdu::window::{
-    DesktopOrder, MonitoredDesktop, ShowState, WindowOrder, WindowOrderBody, WindowPoint, WindowSize, WindowState,
-    WindowStyle, WindowingOrder,
+    DesktopOrder, IconInfo, IconSource, MonitoredDesktop, ShowState, WindowIcon, WindowOrder, WindowOrderBody,
+    WindowPoint, WindowSize, WindowState, WindowStyle, WindowingOrder,
 };
-use ironrdp_rail::{ExecutePdu, ExecuteResult, ExecuteResultPdu, GetApplicationIdResponsePdu, RailPdu, SystemCommand};
+use ironrdp_rail::{
+    ClientStatusPdu, ExecutePdu, ExecuteResult, ExecuteResultPdu, GetApplicationIdResponsePdu, RailPdu, SystemCommand,
+};
 use ironrdp_server::{
     EgfxServerMessage, GfxServerHandle, KeyboardEvent, MouseButton, MouseEvent, ServerEvent, WindowingOrders,
     WindowingOrdersStatus,
@@ -86,6 +89,11 @@ pub(crate) fn current_generation() -> u64 {
     GENERATION.load(Ordering::Acquire)
 }
 
+struct PublishedApp {
+    bundle_id: String,
+    icons: Option<[IconInfo; 2]>,
+}
+
 struct RemoteWindow {
     rail_id: u32,
     owner: Option<u32>,
@@ -127,13 +135,13 @@ pub(crate) struct Controller {
     tx: mpsc::Sender<ControllerEvent>,
     events: Option<mpsc::UnboundedSender<ServerEvent>>,
     generation: u64,
-    rail_ready: bool,
+    client_status: Option<ClientStatusPdu>,
     pending_executes: Vec<ExecutePdu>,
     gfx: Option<GfxServerHandle>,
     startup_deadline: Option<Instant>,
     permits: Arc<Semaphore>,
-    /// Published bundle identifiers by process, kept across connections.
-    apps: HashMap<i32, String>,
+    /// Published applications by process, kept across connections.
+    apps: HashMap<i32, PublishedApp>,
     test_pattern: Option<TestPattern>,
     next_rail_id: u32,
     /// Indexed by CoreGraphics number, not by the ID sent to the client.
@@ -160,7 +168,7 @@ impl Controller {
             tx,
             events: None,
             generation: 0,
-            rail_ready: false,
+            client_status: None,
             pending_executes: Vec::new(),
             gfx: None,
             startup_deadline: None,
@@ -260,7 +268,7 @@ impl Controller {
         for release in mouse_button_release_events(self.pressed_buttons, self.pointer) {
             self.post(release);
         }
-        self.rail_ready = false;
+        self.client_status = None;
         self.pending_executes.clear();
         self.gfx = None;
         self.startup_deadline = None;
@@ -282,7 +290,7 @@ impl Controller {
         match pdu {
             RailPdu::ClientStatus(status) => {
                 debug!(flags = status.flags, "RAIL client status");
-                self.rail_ready = true;
+                self.client_status = Some(status);
             }
             RailPdu::ClientSystemParameters(_) => {}
             // Execute can arrive immediately after the handshake, before graphics negotiation finishes.
@@ -298,11 +306,11 @@ impl Controller {
             RailPdu::GetApplicationIdRequest(request) => {
                 let window_id = request.window_id;
                 if let Some(window) = self.rail_window(window_id)
-                    && let Some(bundle_id) = self.apps.get(&window.native.pid)
+                    && let Some(app) = self.apps.get(&window.native.pid)
                 {
                     self.send_rail(RailPdu::GetApplicationIdResponse(GetApplicationIdResponsePdu {
                         window_id,
-                        application_id: bundle_id.clone(),
+                        application_id: app.bundle_id.clone(),
                     }));
                 }
             }
@@ -451,7 +459,11 @@ impl Controller {
         match result {
             Ok(pid) => {
                 info!(alias, pid, "Launched published application");
-                self.apps.insert(pid, bundle_id);
+                let icons = native::application_icons(pid);
+                if icons.is_none() {
+                    debug!(pid, "Application icon unavailable");
+                }
+                self.apps.insert(pid, PublishedApp { bundle_id, icons });
                 if generation == self.generation {
                     self.send_execute_result(&request, ExecuteResult::Ok, 0);
                 }
@@ -677,18 +689,18 @@ impl Controller {
     }
 
     async fn poll(&mut self) {
-        self.apps.retain(|pid, bundle_id| {
-            let running = native::is_running(*pid, bundle_id);
+        self.apps.retain(|pid, app| {
+            let running = native::is_running(*pid, &app.bundle_id);
             if !running {
-                info!(bundle_id, pid, "Published application exited");
+                info!(bundle_id = app.bundle_id, pid, "Published application exited");
             }
             running
         });
         let graphics_ready = self.graphics_ready();
-        if !self.rail_ready || !graphics_ready {
+        if self.client_status.is_none() || !graphics_ready {
             if self.startup_deadline.is_some_and(|deadline| deadline <= Instant::now()) {
                 warn!(
-                    rail_ready = self.rail_ready,
+                    rail_ready = self.client_status.is_some(),
                     graphics_ready, "RemoteApp channel startup timed out"
                 );
                 if current_generation() == self.generation
@@ -739,8 +751,12 @@ impl Controller {
             current.insert(0, pattern.native_window());
         }
 
-        let orders = self.window_orders(&current);
-        if !orders.is_empty() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for orders in window_order_batches(self.window_orders(&current)) {
+            if current_generation() != self.generation {
+                self.reset_connection();
+                return;
+            }
             let Some(events) = &self.events else { return };
             let (request, completion) = WindowingOrders::new(orders);
             if events.send(ServerEvent::WindowingOrders(request)).is_err() {
@@ -748,7 +764,7 @@ impl Controller {
                 self.reset_connection();
                 return;
             }
-            let result = tokio::time::timeout(Duration::from_secs(5), completion).await;
+            let result = tokio::time::timeout_at(deadline, completion).await;
             if !matches!(result, Ok(Ok(Ok(WindowingOrdersStatus::Written)))) {
                 warn!(?result, "Window synchronization failed");
                 if current_generation() == self.generation {
@@ -759,9 +775,9 @@ impl Controller {
                 self.reset_connection();
                 return;
             }
-            if !self.desktop_hooked {
-                self.desktop_synchronized();
-            }
+        }
+        if !self.desktop_hooked {
+            self.desktop_synchronized();
         }
         self.update_grace(!current.is_empty() || self.test_pattern.is_some());
 
@@ -864,6 +880,25 @@ impl Controller {
             entry.owner = owner;
             entry.announced = true;
             orders.push(window_state_order(entry, is_new));
+            if is_new
+                && !native.is_popup()
+                && self
+                    .client_status
+                    .is_some_and(|status| status.flags & ClientStatusPdu::SUPPRESS_ICON_ORDERS == 0)
+                && let Some([small, large]) = self.apps.get(&native.pid).and_then(|app| app.icons.as_ref())
+            {
+                for (big, icon) in [(false, small), (true, large)] {
+                    orders.push(WindowingOrder::Window(WindowOrder {
+                        window_id: entry.rail_id,
+                        is_new: false,
+                        body: WindowOrderBody::Icon(WindowIcon {
+                            big,
+                            overlay: false,
+                            icon: IconSource::Icon(icon.clone()),
+                        }),
+                    }));
+                }
+            }
         }
 
         let ids: Vec<_> = topmost_first_window_ids(current)
@@ -1067,6 +1102,27 @@ fn flush_gfx(
     }
 }
 
+fn window_order_batches(orders: Vec<WindowingOrder>) -> Vec<Vec<WindowingOrder>> {
+    // Fit one Fast-Path update even when the client cannot reassemble fragments.
+    const BUDGET: usize = 16_374 /* MAX_FASTPATH_UPDATE_SIZE */ - 2 /* numberOrders */;
+    let mut batches = Vec::new();
+    let mut batch = Vec::new();
+    let mut bytes = 0;
+    for order in orders {
+        let size = order.size();
+        if BUDGET < bytes + size && !batch.is_empty() {
+            batches.push(core::mem::take(&mut batch));
+            bytes = 0;
+        }
+        batch.push(order);
+        bytes += size;
+    }
+    if !batch.is_empty() {
+        batches.push(batch);
+    }
+    batches
+}
+
 fn window_state_order(window: &RemoteWindow, is_new: bool) -> WindowingOrder {
     let native = &window.native;
     let bounds = native.bounds;
@@ -1085,6 +1141,18 @@ fn window_state_order(window: &RemoteWindow, is_new: bool) -> WindowingOrder {
         bottom: u16::try_from(bounds.height).unwrap_or(u16::MAX),
     };
     let popup = native.is_popup();
+    // TitleInfo allows 520 bytes of UTF-16; keep the full native title for Accessibility matching.
+    let mut units = 0;
+    let title = native
+        .title
+        .as_deref()
+        .unwrap_or_default()
+        .chars()
+        .take_while(|ch| {
+            units += ch.len_utf16();
+            units <= 260
+        })
+        .collect();
     WindowingOrder::Window(WindowOrder {
         window_id: window.rail_id,
         is_new,
@@ -1099,7 +1167,7 @@ fn window_state_order(window: &RemoteWindow, is_new: bool) -> WindowingOrder {
             } else {
                 ShowState::Show
             }),
-            title: Some(native.title.clone().unwrap_or_default()),
+            title: Some(title),
             client_offset: Some(offset),
             client_area_size: Some(size),
             window_offset: Some(offset),
@@ -1264,7 +1332,7 @@ mod tests {
 
         let mut controller = controller();
         controller.generation = current_generation();
-        controller.rail_ready = true;
+        controller.client_status = Some(ClientStatusPdu { flags: 0 });
         let (events, rx) = mpsc::unbounded_channel();
         controller.events = Some(events);
         let mut gfx = GraphicsPipelineServer::new(Box::new(crate::server::GfxHandler));
@@ -1284,7 +1352,13 @@ mod tests {
         use ironrdp_rail::GetApplicationIdRequestPdu;
 
         let (mut controller, _client, mut rx) = connected_controller();
-        controller.apps.insert(1, "org.example.Fixture".into());
+        controller.apps.insert(
+            1,
+            PublishedApp {
+                bundle_id: "org.example.Fixture".into(),
+                icons: None,
+            },
+        );
         controller.window_orders(&[window(42, 0)]);
         controller.desktop_synchronized();
         let window_id = controller.windows[&42].rail_id;
@@ -1304,6 +1378,99 @@ mod tests {
         controller.window_orders(&[window(42, 0)]);
         controller.on_rail(request).await;
         assert!(rx.try_recv().is_err());
+    }
+
+    // oracle: spec MS-RDPERP §3.3.5.1.6 Constructing Window Information Orders and §2.2.1.3.1.2.2 Window Icon
+    #[tokio::test]
+    async fn reconnect_respects_the_new_clients_icon_preference() {
+        let mut controller = controller();
+        let icons = [16u16, 32].map(|size| IconInfo {
+            cache_entry: IconInfo::NO_CACHE_ENTRY,
+            cache_id: IconInfo::NO_CACHE_ID,
+            bpp: 32,
+            width: size,
+            height: size,
+            bits_mask: Vec::new(),
+            color_table: Vec::new(),
+            bits_color: vec![0xff; usize::from(size).pow(2) * 4],
+        });
+        controller.apps.insert(
+            1,
+            PublishedApp {
+                bundle_id: "org.example.Fixture".into(),
+                icons: Some(icons),
+            },
+        );
+        let documents = [window(1, 0), window(2, 1)];
+        controller
+            .on_rail(RailPdu::ClientStatus(ClientStatusPdu {
+                flags: ClientStatusPdu::SUPPRESS_ICON_ORDERS,
+            }))
+            .await;
+        assert!(icons_sent(controller.window_orders(&documents)).is_empty());
+        controller.reset_connection();
+        controller
+            .on_rail(RailPdu::ClientStatus(ClientStatusPdu { flags: 0 }))
+            .await;
+        let sent = icons_sent(controller.window_orders(&documents));
+        let id = controller.windows[&1].rail_id;
+        assert_eq!(sent, [(id, false, 16), (id, true, 32)]);
+
+        fn icons_sent(orders: Vec<WindowingOrder>) -> Vec<(u32, bool, u16)> {
+            orders
+                .into_iter()
+                .filter_map(|order| {
+                    let WindowingOrder::Window(WindowOrder {
+                        window_id,
+                        body: WindowOrderBody::Icon(icon),
+                        ..
+                    }) = order
+                    else {
+                        return None;
+                    };
+                    let IconSource::Icon(info) = icon.icon else {
+                        panic!("no icon cache negotiated");
+                    };
+                    Some((window_id, icon.big, info.width))
+                })
+                .collect()
+        }
+    }
+
+    // oracle: spec MS-RDPERP §2.2.1.3.1.2.1 New or Existing Window (TitleInfo)
+    #[test]
+    fn long_titles_keep_complete_unicode_characters_at_the_wire_limit() {
+        let mut document = window(1, 0);
+        let prefix = "A".repeat(259);
+        document.title = Some(format!("{prefix}🧪"));
+        let orders = controller().window_orders(&[document]);
+        let WindowingOrder::Window(WindowOrder {
+            body: WindowOrderBody::State(state),
+            ..
+        }) = &orders[1]
+        else {
+            panic!("missing window state");
+        };
+        assert_eq!(state.title.as_ref(), Some(&prefix));
+    }
+
+    // oracle: mutant one large snapshot exceeds a client's single Fast-Path update limit
+    #[test]
+    fn large_snapshot_fits_without_reordering_or_losing_window_orders() {
+        let windows: Vec<_> = (1..=32)
+            .map(|id| NativeWindow {
+                title: Some("A".repeat(256)),
+                ..window(id, 0)
+            })
+            .collect();
+        let orders = controller().window_orders(&windows);
+        let batches = window_order_batches(orders.clone());
+        for batch in &batches {
+            let bytes =
+                2 /* numberOrders */ + batch.iter().map(|order| encode_vec(order).unwrap().len()).sum::<usize>();
+            assert!(bytes <= 16_374, "{bytes} bytes");
+        }
+        assert_eq!(batches.into_iter().flatten().collect::<Vec<_>>(), orders);
     }
 
     // oracle: spec MS-RDPERP §1.3.2.4 RAIL Virtual Channel Messages and §3.3.5.2.2.1 Processing Execute PDU
