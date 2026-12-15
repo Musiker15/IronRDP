@@ -6,7 +6,7 @@
 use core::cmp::Reverse;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
 use anyhow::Context as _;
@@ -172,7 +172,8 @@ pub(crate) struct Controller {
     events: Option<mpsc::UnboundedSender<ServerEvent>>,
     generation: u64,
     client_status: Option<ClientStatusPdu>,
-    pending_executes: Vec<ExecutePdu>,
+    pending_executes: VecDeque<ExecutePdu>,
+    pending_rail: VecDeque<(Instant, oneshot::Receiver<()>)>,
     gfx: Option<GfxServerHandle>,
     pub(crate) gfx_handler: GfxHandler,
     graphics_permit: Arc<Semaphore>,
@@ -210,7 +211,8 @@ impl Controller {
             events: None,
             generation: 0,
             client_status: None,
-            pending_executes: Vec::new(),
+            pending_executes: VecDeque::new(),
+            pending_rail: VecDeque::new(),
             gfx: None,
             gfx_handler: GfxHandler::default(),
             graphics_permit: Arc::new(Semaphore::new(1)),
@@ -272,6 +274,15 @@ impl Controller {
             match event {
                 Some(event) => self.handle(event).await,
                 None => self.poll().await,
+            }
+            // A desktop snapshot can release several queued launches at once.
+            // Finish their replies before consuming another request, without retrying ambiguous launches.
+            while let Some((deadline, written)) = self.pending_rail.pop_front() {
+                if !matches!(tokio::time::timeout_at(deadline, written).await, Ok(Ok(()))) {
+                    warn!("RAIL reply failed or timed out; disconnecting the client");
+                    self.disconnect(ProtocolIndependentCode::ServerDeniedConnection);
+                    break;
+                }
             }
         }
     }
@@ -351,6 +362,7 @@ impl Controller {
         self.pressed_keys = PressedKeys::default();
         self.client_status = None;
         self.pending_executes.clear();
+        self.pending_rail.clear();
         self.gfx = None;
         self.pending_graphics = None;
         self.frame_ack_deadline = None;
@@ -382,7 +394,7 @@ impl Controller {
             // Execute can arrive immediately after the handshake, before graphics negotiation finishes.
             RailPdu::Execute(request) if !self.desktop_hooked => {
                 if self.pending_executes.len() < MAX_RAIL_WRITES {
-                    self.pending_executes.push(request);
+                    self.pending_executes.push_back(request);
                 } else {
                     self.send_execute_result(&request, ExecuteResult::HookNotLoaded, 0);
                 }
@@ -598,7 +610,7 @@ impl Controller {
         }
     }
 
-    fn send_execute_result(&self, request: &ExecutePdu, result: ExecuteResult, raw_result: u32) {
+    fn send_execute_result(&mut self, request: &ExecutePdu, result: ExecuteResult, raw_result: u32) {
         let pdu = RailPdu::ExecuteResult(ExecuteResultPdu {
             flags: request.flags,
             result,
@@ -608,20 +620,23 @@ impl Controller {
         self.send_rail(pdu);
     }
 
-    fn send_rail(&self, pdu: RailPdu) {
+    fn send_rail(&mut self, pdu: RailPdu) {
         let Some(events) = &self.events else {
             warn!("Server events are unavailable");
+            self.reset_connection();
             return;
         };
         let payload = match ironrdp_core::encode_vec(&pdu) {
             Ok(payload) => payload,
             Err(error) => {
-                warn!(%error, "Failed to encode RAIL PDU");
+                warn!(%error, "Failed to encode RAIL reply; disconnecting the client");
+                self.disconnect(ProtocolIndependentCode::ServerDeniedConnection);
                 return;
             }
         };
         let Ok(permit) = Arc::clone(&self.permits).try_acquire_owned() else {
-            warn!("RAIL output is backlogged; dropping PDU");
+            warn!("RAIL output is backlogged; disconnecting the client");
+            self.disconnect(ProtocolIndependentCode::ServerDeniedConnection);
             return;
         };
         let generation = self.generation;
@@ -635,14 +650,10 @@ impl Controller {
         });
         if sent.is_err() {
             warn!("Server event loop is gone");
+            self.reset_connection();
             return;
         }
-        // The server cancels a write whose receiver is dropped before it starts.
-        tokio::spawn(async move {
-            if written.await.is_err() {
-                warn!("RAIL PDU was discarded or failed");
-            }
-        });
+        self.pending_rail.push_back((Instant::now() + WRITE_TIMEOUT, written));
     }
 
     fn on_keyboard(&mut self, event: KeyboardEvent) {
@@ -941,6 +952,9 @@ impl Controller {
         }
         if !self.desktop_hooked {
             self.desktop_synchronized();
+            if !self.desktop_hooked {
+                return;
+            }
         }
         self.update_grace(Instant::now(), !current.is_empty() || self.test_pattern.is_some());
 
@@ -952,7 +966,7 @@ impl Controller {
 
     fn desktop_synchronized(&mut self) {
         self.desktop_hooked = true;
-        for request in core::mem::take(&mut self.pending_executes) {
+        while let Some(request) = self.pending_executes.pop_front() {
             self.on_execute(request);
         }
     }
@@ -1899,6 +1913,75 @@ mod tests {
         assert_eq!(batches.into_iter().flatten().collect::<Vec<_>>(), orders);
     }
 
+    fn execute(executable: &str) -> RailPdu {
+        RailPdu::Execute(ExecutePdu {
+            flags: 0,
+            executable: executable.into(),
+            working_directory: String::new(),
+            arguments: String::new(),
+        })
+    }
+
+    // oracle: spec MS-RDPERP §2.2.2.3.2 Server Execute Result PDU and §3.3.5.2.2.2 Sending Execute Result PDU
+    #[tokio::test]
+    async fn delayed_writes_preserve_each_execute_result() {
+        let (mut controller, _client, mut output) = connected_controller();
+        controller.desktop_synchronized();
+        let (tx, rx) = mpsc::channel(8);
+        let (_end, ended) = watch::channel(None);
+        for i in 0..8 {
+            tx.try_send(ControllerEvent::Rail {
+                generation: controller.generation,
+                pdu: execute(&format!("||unpublished{i}")),
+            })
+            .unwrap();
+        }
+        tokio::select! {
+            biased;
+            _ = controller.run(rx, ended) => panic!("controller stopped"),
+            () = async {
+                for i in 0..8 {
+                    let Ok(Some(ServerEvent::StaticChannelWithCompletion { payload, completion, .. })) =
+                        tokio::time::timeout(Duration::from_secs(1), output.recv()).await
+                    else {
+                        panic!("missing Execute Result {i}");
+                    };
+                    assert!(matches!(
+                        decode::<RailPdu>(&payload).unwrap(),
+                        RailPdu::ExecuteResult(ExecuteResultPdu { result: ExecuteResult::NotInAllowlist, executable, .. })
+                            if executable == format!("||unpublished{i}")
+                    ));
+                    completion.send(()).unwrap();
+                }
+            } => {}
+        }
+    }
+
+    // oracle: mutant a discarded Execute Result leaves the client waiting for a launch that already succeeded
+    #[tokio::test]
+    async fn discarded_execute_result_ends_the_connection() {
+        let (mut controller, _client, mut output) = connected_controller();
+        Arc::get_mut(&mut controller.config)
+            .unwrap()
+            .publications
+            .insert("pattern".into(), Publication::TestPattern);
+        controller.desktop_synchronized();
+        let (tx, rx) = mpsc::channel(1);
+        let (_end, ended) = watch::channel(None);
+        tx.try_send(ControllerEvent::Rail {
+            generation: controller.generation,
+            pdu: execute("||pattern"),
+        })
+        .unwrap();
+        tokio::select! {
+            _ = controller.run(rx, ended) => panic!("controller stopped"),
+            result = tokio::time::timeout(Duration::from_secs(1), async {
+                assert!(matches!(output.recv().await, Some(ServerEvent::StaticChannelWithCompletion { .. })));
+                output.recv().await
+            }) => assert!(matches!(result, Ok(Some(ServerEvent::Disconnect(_))))),
+        }
+    }
+
     // oracle: spec MS-RDPERP §1.3.2.4 RAIL Virtual Channel Messages and §3.3.5.2.2.1 Processing Execute PDU
     #[tokio::test]
     async fn execute_after_handshake_survives_pending_desktop_sync() {
@@ -1907,13 +1990,7 @@ mod tests {
             .unwrap()
             .publications
             .insert("pattern".into(), Publication::TestPattern);
-        let request = ExecutePdu {
-            flags: 0,
-            executable: "||pattern".into(),
-            working_directory: String::new(),
-            arguments: String::new(),
-        };
-        controller.on_rail(RailPdu::Execute(request)).await;
+        controller.on_rail(execute("||pattern")).await;
         assert!(rx.try_recv().is_err());
 
         controller.desktop_synchronized();

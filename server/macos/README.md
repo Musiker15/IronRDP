@@ -28,6 +28,8 @@ The server checks one configured username and password; it does not consult macO
 The credentials file holds the username and password on its first two lines and must have mode `0600`.
 Without `--credentials-file`, set `IRONRDP_MACOS_USERNAME` and `IRONRDP_MACOS_PASSWORD`.
 Launch arguments, a working directory, and Execute flags are refused.
+If a RAIL reply fails or its write stalls for five seconds, the server disconnects without retrying the launch.
+Check the windows after reconnecting before launching the application again.
 
 Applications outlive the connection.
 Reconnecting to the same server process restores published windows without another launch.
