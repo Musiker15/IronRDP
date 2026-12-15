@@ -21,11 +21,11 @@ use objc2_core_foundation::{CFArray, CFBoolean, CFRetained, CFString, CFType, CG
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGColorSpace, CGContext, CGDataProvider, CGDisplayBounds, CGEvent, CGEventFlags,
     CGEventTapLocation, CGEventType, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, CGMainDisplayID, CGMouseButton,
-    CGPreflightPostEventAccess, CGPreflightScreenCaptureAccess, CGScrollEventUnit, CGWindowListCopyWindowInfo,
-    CGWindowListCreate, CGWindowListOption, kCGNullWindowID, kCGWindowBounds, kCGWindowIsOnscreen, kCGWindowLayer,
-    kCGWindowName, kCGWindowNumber, kCGWindowOwnerPID,
+    CGPreflightPostEventAccess, CGPreflightScreenCaptureAccess, CGScrollEventUnit, CGSessionCopyCurrentDictionary,
+    CGWindowListCopyWindowInfo, CGWindowListCreate, CGWindowListOption, kCGNullWindowID, kCGWindowBounds,
+    kCGWindowIsOnscreen, kCGWindowLayer, kCGWindowName, kCGWindowNumber, kCGWindowOwnerPID,
 };
-use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString};
+use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString, ns_string};
 use objc2_screen_capture_kit::{
     SCContentFilter, SCScreenshotManager, SCShareableContent, SCStreamConfiguration, SCWindow,
 };
@@ -64,6 +64,27 @@ impl Permissions {
     pub(crate) fn control_allowed(self) -> bool {
         self.accessibility && self.post_events
     }
+}
+
+/// Checks the server's own Quartz session, not just the user currently listed on `/dev/console`.
+pub(crate) fn console_active() -> bool {
+    // UNTESTED: A real user switch must clear the old session's on-console flag to stop desktop access.
+    // Check it with fast user switching before qualifying a new macOS version.
+    let Some(session) = CGSessionCopyCurrentDictionary() else {
+        return false;
+    };
+    // SAFETY: The Quartz session dictionary is toll-free bridged to NSDictionary with string keys.
+    let session = unsafe { &*core::ptr::from_ref(&*session).cast() };
+    // SAFETY: geteuid takes no arguments and has no preconditions.
+    owns_console(session, unsafe { libc::geteuid() })
+}
+
+fn owns_console(session: &NSDictionary<NSString, objc2::runtime::AnyObject>, uid: u32) -> bool {
+    // CGSession.h defines these keys as CFSTR macros, not exported symbols.
+    uid != 0
+        && number(session, ns_string!("kCGSSessionUserIDKey")) == Some(i64::from(uid))
+        && number(session, ns_string!("kCGSSessionOnConsoleKey")) == Some(1)
+        && number(session, ns_string!("kCGSessionLoginDoneKey")) == Some(1)
 }
 
 /// A rectangle in global display points, origin at the top left of the main display.
@@ -388,11 +409,20 @@ fn round_u32(value: f64) -> u32 {
 pub(crate) async fn launch(bundle_id: &str) -> anyhow::Result<i32> {
     let status = tokio::task::spawn_blocking({
         let bundle_id = bundle_id.to_owned();
-        move || Command::new("/usr/bin/open").arg("-b").arg(bundle_id).status()
+        move || {
+            ensure!(
+                objc2::rc::autoreleasepool(|_| console_active()),
+                "console session is no longer active"
+            );
+            Command::new("/usr/bin/open")
+                .arg("-b")
+                .arg(bundle_id)
+                .status()
+                .context("failed to run /usr/bin/open")
+        }
     })
     .await
-    .context("launch task failed")?
-    .context("failed to run /usr/bin/open")?;
+    .context("launch task failed")??;
     ensure!(status.success(), "open -b {bundle_id} failed with {status}");
 
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -575,6 +605,7 @@ fn window_action_once(snapshot: &[NativeWindow], window: &NativeWindow, action: 
         _ => bail!("{} Accessibility windows match window {}", matches.len(), window.id),
     };
 
+    ensure!(console_active(), "console session is no longer active");
     match action {
         WindowAction::Raise => {
             activate(window.pid)?;
@@ -808,6 +839,7 @@ pub(crate) fn post_input(
         }
     };
     let event = created.ok_or_else(|| anyhow!("macOS could not create the input event"))?;
+    ensure!(console_active(), "console session is no longer active");
     if let Some((bit, pressed)) = button_state {
         if pressed {
             *pressed_buttons |= bit;
@@ -1026,6 +1058,33 @@ fn image_to_bgrx(id: u32, image: &CGImage) -> Option<Capture> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // oracle: reference CGSession.h and the Parallels guest's logged-in Quartz session (501, true, true)
+    #[test]
+    fn only_the_logged_in_console_owner_can_serve() {
+        let keys = [
+            ns_string!("kCGSSessionUserIDKey"),
+            ns_string!("kCGSSessionOnConsoleKey"),
+            ns_string!("kCGSessionLoginDoneKey"),
+        ];
+        let session = |uid, foreground, logged_in| {
+            NSDictionary::<NSString, objc2::runtime::AnyObject>::from_slices(
+                &keys,
+                &[
+                    &NSNumber::new_u32(uid),
+                    &NSNumber::new_bool(foreground),
+                    &NSNumber::new_bool(logged_in),
+                ],
+            )
+        };
+        let active = session(501, true, true);
+        assert!(owns_console(&active, 501));
+        assert!(!owns_console(&active, 502));
+        assert!(!owns_console(&session(501, false, true), 501));
+        assert!(!owns_console(&session(501, true, false), 501));
+        assert!(!owns_console(&session(0, true, true), 0));
+        assert!(!owns_console(&NSDictionary::new(), 501));
+    }
 
     // oracle: mutant a stalled callback retains a partial batch and accepts late images after timeout
     #[tokio::test]

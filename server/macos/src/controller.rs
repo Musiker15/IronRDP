@@ -168,6 +168,7 @@ impl PressedKeys {
 
 pub(crate) struct Controller {
     config: Arc<Config>,
+    console_active: fn() -> bool,
     tx: mpsc::Sender<ControllerEvent>,
     events: Option<mpsc::UnboundedSender<ServerEvent>>,
     generation: u64,
@@ -204,9 +205,10 @@ pub(crate) struct Controller {
 }
 
 impl Controller {
-    pub(crate) fn new(config: Arc<Config>, tx: mpsc::Sender<ControllerEvent>) -> Self {
+    pub(crate) fn new(config: Arc<Config>, tx: mpsc::Sender<ControllerEvent>, console_active: fn() -> bool) -> Self {
         Self {
             config,
+            console_active,
             tx,
             events: None,
             generation: 0,
@@ -265,6 +267,9 @@ impl Controller {
                     self.generation += 1;
                 }
                 _ => {}
+            }
+            if event.is_some() && self.gfx.is_some() && !self.check_console() {
+                continue;
             }
             if self.desktop_hooked && !self.graphics_ready() {
                 warn!("RemoteApp graphics channel lost; disconnecting the client");
@@ -337,6 +342,15 @@ impl Controller {
             self.generation = generation;
             self.reset_connection();
         }
+    }
+
+    fn check_console(&mut self) -> bool {
+        if (self.console_active)() {
+            return true;
+        }
+        warn!("Server user no longer owns the active console; disconnecting the client");
+        self.disconnect(ProtocolIndependentCode::ServerDeniedConnection);
+        false
     }
 
     fn disconnect(&mut self, reason: ProtocolIndependentCode) {
@@ -859,6 +873,9 @@ impl Controller {
 
     async fn poll(&mut self) {
         self.refresh_applications(native::is_running).await;
+        if self.gfx.is_some() && !self.check_console() {
+            return;
+        }
         let graphics_ready = self.graphics_ready();
         if self.client_status.is_none() || !graphics_ready {
             if self.startup_deadline.is_some_and(|deadline| deadline <= Instant::now()) {
@@ -949,6 +966,9 @@ impl Controller {
                 self.disconnect(ProtocolIndependentCode::RpcInitiatedDisconnect);
                 return;
             }
+        }
+        if !self.desktop_hooked && !self.check_console() {
+            return;
         }
         if !self.desktop_hooked {
             self.desktop_synchronized();
@@ -1174,6 +1194,9 @@ impl Controller {
     fn finish_capture(&mut self, now: Instant, result: anyhow::Result<Vec<Capture>>) {
         if current_generation() != self.generation {
             self.reset_connection();
+            return;
+        }
+        if !self.check_console() {
             return;
         }
         let mut captures = match result {
@@ -1479,7 +1502,7 @@ mod tests {
             password: String::new(),
             publications: BTreeMap::new(),
         };
-        Controller::new(Arc::new(config), mpsc::channel(1).0)
+        Controller::new(Arc::new(config), mpsc::channel(1).0, || true)
     }
 
     // oracle: spec MS-RDPBCGR §2.2.8.1.2.2.1 Fast-Path Keyboard Event (Pause sequence)
@@ -1712,6 +1735,26 @@ mod tests {
         }
         controller.gfx = Some(Arc::new(std::sync::Mutex::new(gfx)));
         (controller, client, rx)
+    }
+
+    // oracle: mutant a console switch during capture sends the previous desktop's pixels
+    #[tokio::test]
+    async fn losing_the_console_discards_the_outstanding_capture() {
+        let (mut controller, _client, mut output) = connected_controller();
+        controller.window_orders(&[window(42, 0)]);
+        controller.desktop_synchronized();
+        controller.console_active = || false;
+        controller.finish_capture(
+            Instant::now(),
+            Ok(vec![Capture {
+                id: 42,
+                width: 1,
+                height: 1,
+                bgrx: vec![1, 2, 3, 0],
+            }]),
+        );
+        assert!(matches!(output.try_recv(), Ok(ServerEvent::Disconnect(_))));
+        assert!(output.try_recv().is_err());
     }
 
     // oracle: mutant a full controller queue drops the only key release without ending the connection

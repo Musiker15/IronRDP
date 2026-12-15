@@ -3,6 +3,8 @@
 Experimental RDP server that publishes individual macOS applications as RemoteApp windows.
 
 It requires macOS 14.2 or later, runs as the logged-in console user, and serves one client at a time.
+The server refuses to run as root and disconnects if Quartz can no longer confirm that the server user owns the active console.
+These checks do not detect screen lock.
 Each published window reaches the client as a RAIL window ([MS-RDPERP]) presented from its own graphics pipeline surface ([MS-RDPEGFX]); the server never sends a desktop image.
 Clients must negotiate Enhanced RemoteApp (HIDEF), extended Window List support, and the graphics pipeline.
 Once the display starts, the client has 30 seconds to send RAIL client information and complete graphics negotiation.
@@ -56,7 +58,7 @@ The server uses the main display and interprets mouse coordinates in display poi
 An obscured window can still appear in full on the client.
 The server drops clicks and scrolling when Accessibility cannot confirm the published process at the pointer.
 Move the window clear of the obstruction before retrying.
-On disconnect, the server releases held physical keys, Unicode input, and mouse buttons.
+On disconnect, the server releases held physical keys, Unicode input, and mouse buttons only while it still owns the console.
 If the input queue cannot accept a release, the server disconnects the client to trigger that cleanup.
 These checks do not isolate the shared desktop: focus and stacking can change between a check and the Quartz event.
 Scancode input maps physical key positions rather than translating through the active keyboard layout.

@@ -81,6 +81,10 @@ fn init_logging() {
 }
 
 async fn serve(config: Config) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        native::console_active(),
+        "server requires an active console login as a non-root user"
+    );
     let permissions = Permissions::query();
     info!(?permissions, "macOS privacy permissions");
     if !permissions.screen_capture {
@@ -102,7 +106,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
 
     let (tx, rx) = mpsc::channel(CONTROLLER_QUEUE);
     let (end, ended) = watch::channel(None);
-    let controller = Controller::new(Arc::clone(&config), tx.clone());
+    let controller = Controller::new(Arc::clone(&config), tx.clone(), native::console_active);
     let graphics = Gfx(tx.clone(), controller.gfx_handler.clone());
     let local = tokio::task::LocalSet::new();
     local.spawn_local(controller.run(rx, ended));
@@ -285,6 +289,14 @@ impl ConnectionHandler for Connections {
             ));
         }
 
+        if !native::console_active() {
+            return Err(ServerError::new(
+                "server user does not own the active console",
+                ServerErrorKind::ErrorInfo(ErrorInfo::ProtocolIndependentCode(
+                    ProtocolIndependentCode::ServerDeniedConnection,
+                )),
+            ));
+        }
         Ok(())
     }
 
