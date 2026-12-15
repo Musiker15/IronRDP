@@ -3028,9 +3028,20 @@ impl DeviceCreateResponse {
     }
 
     pub fn decode(device_io_reply: DeviceIoResponse, src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
-        ensure_size!(ctx: Self::NAME, in: src, size: 5);
+        // A successful create may skip Information, which then reads as 0: Windows clients skip it for printers
+        // (MS-RDPEFS 2.2.1.5.1, and the DR_PRN_CREATE_RSP of MS-RDPEPC 2.2.2.10).
+        let size = if device_io_reply.io_status == NtStatus::SUCCESS {
+            4
+        } else {
+            5
+        };
+        ensure_size!(ctx: Self::NAME, in: src, size: size);
         let file_id = src.read_u32();
-        let information = Information::from_bits_retain(src.read_u8());
+        let information = if src.is_empty() {
+            Information::empty()
+        } else {
+            Information::from_bits_retain(src.read_u8())
+        };
 
         Ok(Self {
             device_io_reply,

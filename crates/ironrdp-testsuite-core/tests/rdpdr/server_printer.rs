@@ -3,15 +3,14 @@
 use ironrdp_core::{decode, encode_vec};
 use ironrdp_rdpdr::pdu::RdpdrPdu;
 use ironrdp_rdpdr::pdu::efs::{
-    ClientDeviceListAnnounce, ClientNameRequest, ClientNameRequestUnicodeFlag, DeviceAnnounceHeader,
-    DeviceCreateResponse, Devices, Information, RDPDR_PRINTER_ANNOUNCE_FLAG_ASCII,
-    RDPDR_PRINTER_ANNOUNCE_FLAG_DEFAULTPRINTER, RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT, VERSION_MINOR_RDP51,
-    VersionAndIdPdu, VersionAndIdPduKind,
+    ClientDeviceListAnnounce, ClientNameRequest, ClientNameRequestUnicodeFlag, DeviceAnnounceHeader, Devices,
+    RDPDR_PRINTER_ANNOUNCE_FLAG_ASCII, RDPDR_PRINTER_ANNOUNCE_FLAG_DEFAULTPRINTER,
+    RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT, VERSION_MINOR_RDP51, VersionAndIdPdu, VersionAndIdPduKind,
 };
 use ironrdp_rdpdr::server::{RdpdrServer, RdpdrServerMessage};
 use ironrdp_svc::SvcProcessor as _;
 
-use super::{TrackingServerBackend, completion_id_of, handshake_to_active, read_u32, some_completion};
+use super::{TrackingServerBackend, completion_id_of, handshake_to_active, read_u32};
 
 /// The capability types of the server's Server Core Capability Request.
 fn advertised_capabilities(redirects_printers: bool) -> Vec<u16> {
@@ -231,8 +230,11 @@ fn printer_create_switches_to_xps_before_opening_a_pathless_job() {
     );
 }
 
-// oracle: spec MS-RDPEPC 2.2.2.10: the client answers the create with a DR_CREATE_RSP carrying the job's FileId.
-// mutant: dropping the completion instead of handing it to the backend.
+// oracle: spec MS-RDPEPC 2.2.2.10 and its example 4.1.10: the printer create response is the 16-byte completion
+// header and a 4-byte FileId, without DR_CREATE_RSP's Information, which Windows clients skip for printers
+// (MS-RDPEFS 2.2.1.5.1, note 7).
+// mutant: requiring Information, which ends the connection on a Windows client's response; or dropping the completion
+// instead of handing it to the backend.
 #[test]
 fn printer_create_completion_reaches_the_backend() {
     let mut server = printer_server();
@@ -242,15 +244,33 @@ fn printer_create_completion_reaches_the_backend() {
             xps: true,
         })
         .unwrap();
-    let completion = encode_vec(&RdpdrPdu::DeviceCreateResponse(DeviceCreateResponse {
-        device_io_reply: some_completion(5, request.completion_id),
-        file_id: 3,
-        information: Information::empty(),
-    }))
-    .unwrap();
+    let mut completion = vec![0x72, 0x44, 0x43, 0x49]; // RDPDR_CTYP_CORE, PAKID_CORE_DEVICE_IOCOMPLETION
+    completion.extend_from_slice(&5u32.to_le_bytes()); // DeviceId
+    completion.extend_from_slice(&request.completion_id.to_le_bytes()); // CompletionId
+    completion.extend_from_slice(&0u32.to_le_bytes()); // IoStatus: STATUS_SUCCESS
+    completion.extend_from_slice(&3u32.to_le_bytes()); // FileId
     assert!(server.process(&completion).unwrap().is_empty());
     assert_eq!(
         server.downcast_backend::<TrackingServerBackend>().unwrap().completions,
         vec!["create"]
     );
+}
+
+// oracle: spec MS-RDPEFS 2.2.1.5.1: Information may be skipped only when IoStatus is STATUS_SUCCESS.
+// mutant: accepting a failed create response that ends at its FileId.
+#[test]
+fn failed_create_completion_still_needs_its_information() {
+    let mut server = printer_server();
+    let request = server
+        .drive_request(RdpdrServerMessage::PrinterCreate {
+            device_id: 5,
+            xps: true,
+        })
+        .unwrap();
+    let mut completion = vec![0x72, 0x44, 0x43, 0x49];
+    completion.extend_from_slice(&5u32.to_le_bytes());
+    completion.extend_from_slice(&request.completion_id.to_le_bytes());
+    completion.extend_from_slice(&0xC000_0022u32.to_le_bytes()); // IoStatus: STATUS_ACCESS_DENIED
+    completion.extend_from_slice(&0u32.to_le_bytes());
+    assert!(server.process(&completion).is_err());
 }
