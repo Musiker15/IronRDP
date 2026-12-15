@@ -6250,6 +6250,41 @@ async fn active_session(
             }
         }
 
+        // MS-RDPERP 3.3.5.1.8 brackets the snapshot, which may span several updates.
+        // Keep the timed fallback only for servers that never signal synchronization.
+        if !shutting_down && let Some(rail) = active_stage.get_svc_processor_mut::<RailClient>() {
+            use ironrdp_pdu::window::{DesktopOrder, WindowingOrder};
+
+            let mut completed = false;
+            for output in &iteration.outputs {
+                let ActiveStageOutput::WindowingOrders(orders) = output else {
+                    continue;
+                };
+                for order in orders {
+                    let WindowingOrder::Desktop(DesktopOrder::ActivelyMonitored(desktop)) = order else {
+                        continue;
+                    };
+                    if desktop.arc_began {
+                        rail.begin_desktop_synchronization();
+                        rail_queue_release_deadline = None;
+                        completed = false;
+                    } else if desktop.arc_completed {
+                        rail_queue_release_deadline = None;
+                        completed = true;
+                    }
+                }
+            }
+            if completed {
+                let messages = rail
+                    .complete_desktop_synchronization()
+                    .map_err(|error| ironrdp_session::custom_err!("RAIL", error))?;
+                let frame = active_stage.process_svc_processor_messages(messages)?;
+                if !frame.is_empty() {
+                    iteration.outputs.push(ActiveStageOutput::ResponseFrame(frame));
+                }
+            }
+        }
+
         let mut desktop_damage_regions = active_stage.take_damage_regions();
         let mut desktop_damage_delivered = false;
         for out in iteration.outputs {
