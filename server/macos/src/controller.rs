@@ -17,7 +17,7 @@ use ironrdp_pdu::window::{
     DesktopOrder, MonitoredDesktop, ShowState, WindowOrder, WindowOrderBody, WindowPoint, WindowSize, WindowState,
     WindowStyle, WindowingOrder,
 };
-use ironrdp_rail::{ExecutePdu, ExecuteResult, ExecuteResultPdu, RailPdu, SystemCommand};
+use ironrdp_rail::{ExecutePdu, ExecuteResult, ExecuteResultPdu, GetApplicationIdResponsePdu, RailPdu, SystemCommand};
 use ironrdp_server::{
     EgfxServerMessage, GfxServerHandle, KeyboardEvent, MouseButton, MouseEvent, ServerEvent, WindowingOrders,
     WindowingOrdersStatus,
@@ -74,7 +74,7 @@ pub(crate) enum ControllerEvent {
     Launched {
         generation: u64,
         request: ExecutePdu,
-        alias: String,
+        bundle_id: String,
         result: anyhow::Result<i32>,
     },
 }
@@ -132,8 +132,8 @@ pub(crate) struct Controller {
     gfx: Option<GfxServerHandle>,
     startup_deadline: Option<Instant>,
     permits: Arc<Semaphore>,
-    /// Published applications started by clients, kept across connections.
-    apps: HashMap<String, i32>,
+    /// Published bundle identifiers by process, kept across connections.
+    apps: HashMap<i32, String>,
     test_pattern: Option<TestPattern>,
     next_rail_id: u32,
     /// Indexed by CoreGraphics number, not by the ID sent to the client.
@@ -239,9 +239,9 @@ impl Controller {
             ControllerEvent::Launched {
                 generation,
                 request,
-                alias,
+                bundle_id,
                 result,
-            } => self.on_launched(generation, request, alias, result),
+            } => self.on_launched(generation, request, bundle_id, result),
         }
     }
 
@@ -295,6 +295,17 @@ impl Controller {
             }
             _ if !self.desktop_hooked => warn!("Ignoring window control before desktop synchronization"),
             RailPdu::Execute(request) => self.on_execute(request),
+            RailPdu::GetApplicationIdRequest(request) => {
+                let window_id = request.window_id;
+                if let Some(window) = self.rail_window(window_id)
+                    && let Some(bundle_id) = self.apps.get(&window.native.pid)
+                {
+                    self.send_rail(RailPdu::GetApplicationIdResponse(GetApplicationIdResponsePdu {
+                        window_id,
+                        application_id: bundle_id.clone(),
+                    }));
+                }
+            }
             RailPdu::Activate(activate) => {
                 if activate.enabled {
                     self.apply_window_action(activate.window_id, WindowAction::Raise).await;
@@ -426,7 +437,7 @@ impl Controller {
                         .send(ControllerEvent::Launched {
                             generation,
                             request,
-                            alias,
+                            bundle_id,
                             result,
                         })
                         .await;
@@ -435,11 +446,12 @@ impl Controller {
         }
     }
 
-    fn on_launched(&mut self, generation: u64, request: ExecutePdu, alias: String, result: anyhow::Result<i32>) {
+    fn on_launched(&mut self, generation: u64, request: ExecutePdu, bundle_id: String, result: anyhow::Result<i32>) {
+        let alias = request.executable.trim_start_matches("||");
         match result {
             Ok(pid) => {
                 info!(alias, pid, "Launched published application");
-                self.apps.insert(alias, pid);
+                self.apps.insert(pid, bundle_id);
                 if generation == self.generation {
                     self.send_execute_result(&request, ExecuteResult::Ok, 0);
                 }
@@ -554,7 +566,7 @@ impl Controller {
                 return;
             }
         }
-        if !self.apps.values().any(|pid| native::is_active(*pid)) {
+        if !self.apps.keys().any(|pid| native::is_active(*pid)) {
             debug!("Ignoring keyboard input without a focused published application");
             return;
         }
@@ -665,10 +677,10 @@ impl Controller {
     }
 
     async fn poll(&mut self) {
-        self.apps.retain(|alias, pid| {
-            let running = native::is_running(*pid);
+        self.apps.retain(|pid, bundle_id| {
+            let running = native::is_running(*pid, bundle_id);
             if !running {
-                info!(alias, pid, "Published application exited");
+                info!(bundle_id, pid, "Published application exited");
             }
             running
         });
@@ -695,7 +707,7 @@ impl Controller {
             return;
         }
 
-        let pids: Vec<i32> = self.apps.values().copied().collect();
+        let pids: Vec<i32> = self.apps.keys().copied().collect();
         // Only a window once shown counts while off screen, as minimized; apps own many hidden windows.
         let mut current = native::list_windows(&pids);
         current.retain(|window| {
@@ -1264,6 +1276,34 @@ mod tests {
         }
         controller.gfx = Some(Arc::new(std::sync::Mutex::new(gfx)));
         (controller, client, rx)
+    }
+
+    // oracle: spec MS-RDPERP §3.3.5.2.7.1 Processing the Get Application ID PDU
+    #[tokio::test]
+    async fn application_id_belongs_to_the_announced_window() {
+        use ironrdp_rail::GetApplicationIdRequestPdu;
+
+        let (mut controller, _client, mut rx) = connected_controller();
+        controller.apps.insert(1, "org.example.Fixture".into());
+        controller.window_orders(&[window(42, 0)]);
+        controller.desktop_synchronized();
+        let window_id = controller.windows[&42].rail_id;
+        let request = RailPdu::GetApplicationIdRequest(GetApplicationIdRequestPdu { window_id });
+        controller.on_rail(request.clone()).await;
+        let ServerEvent::StaticChannelWithCompletion { payload, .. } = rx.try_recv().unwrap() else {
+            panic!("expected an application ID response");
+        };
+        assert_eq!(
+            decode::<RailPdu>(&payload).unwrap(),
+            RailPdu::GetApplicationIdResponse(GetApplicationIdResponsePdu {
+                window_id,
+                application_id: "org.example.Fixture".into(),
+            })
+        );
+        controller.window_orders(&[]);
+        controller.window_orders(&[window(42, 0)]);
+        controller.on_rail(request).await;
+        assert!(rx.try_recv().is_err());
     }
 
     // oracle: spec MS-RDPERP §1.3.2.4 RAIL Virtual Channel Messages and §3.3.5.2.2.1 Processing Execute PDU

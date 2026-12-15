@@ -31,6 +31,7 @@ Applications outlive the connection.
 Reconnecting to the same server process restores published windows without another launch.
 After a server restart, launch the alias again to attach to a running application.
 Use the window IDs in the current RAIL snapshot, not macOS window numbers.
+Clients can request a published window's bundle identifier to group windows from the same application.
 When the last published window closes, the server disconnects the client after 20 seconds; it never logs the user out.
 
 ## Permissions

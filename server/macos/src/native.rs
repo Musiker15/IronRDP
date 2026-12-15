@@ -363,9 +363,12 @@ pub(crate) fn running_pid(bundle_id: &str) -> Option<i32> {
         .map(|app| app.processIdentifier())
 }
 
-/// Whether `pid` is still a running application.
-pub(crate) fn is_running(pid: i32) -> bool {
-    running_application(pid).is_some_and(|app| !app.isTerminated())
+/// Reused process IDs must not publish a different application.
+pub(crate) fn is_running(pid: i32, bundle_id: &str) -> bool {
+    running_application(pid)
+        .filter(|app| !app.isTerminated())
+        .and_then(|app| app.bundleIdentifier())
+        .is_some_and(|id| id.to_string().eq_ignore_ascii_case(bundle_id))
 }
 
 fn running_application(pid: i32) -> Option<Retained<NSRunningApplication>> {
