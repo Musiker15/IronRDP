@@ -1,6 +1,7 @@
 //! Wires the controller into an `RdpServer`.
 
 use core::net::SocketAddr;
+use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 use std::sync::Arc;
 
@@ -102,6 +103,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     let (tx, rx) = mpsc::channel(CONTROLLER_QUEUE);
     let (end, ended) = watch::channel(None);
     let controller = Controller::new(Arc::clone(&config), tx.clone());
+    let graphics = Gfx(tx.clone(), controller.gfx_handler.clone());
     let local = tokio::task::LocalSet::new();
     local.spawn_local(controller.run(rx, ended));
 
@@ -116,7 +118,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         })
         .with_remote_app(Some(remote_app_capabilities()))
         .with_static_channel_factory(Box::new(RailFactory { controller: tx.clone() }))
-        .with_gfx_factory(Some(Box::new(Gfx(tx))))
+        .with_gfx_factory(Some(Box::new(graphics)))
         .with_connection_handler(Some(Box::new(Connections(end))))
         .with_connection_policy(ConnectionPolicy::Reject)
         .build();
@@ -218,7 +220,7 @@ impl RdpServerDisplayUpdates for NoDesktopUpdates {
     }
 }
 
-struct Gfx(mpsc::Sender<ControllerEvent>);
+struct Gfx(mpsc::Sender<ControllerEvent>, GfxHandler);
 
 impl ServerEventSender for Gfx {
     fn set_sender(&mut self, sender: mpsc::UnboundedSender<ServerEvent>) {
@@ -230,14 +232,27 @@ impl ServerEventSender for Gfx {
 
 impl GfxServerFactory for Gfx {
     fn build_gfx_handler(&self, _ctx: GfxContext) -> Box<dyn GraphicsPipelineHandler> {
-        Box::new(GfxHandler)
+        Box::new(self.1.clone())
     }
 }
 
-pub(crate) struct GfxHandler;
+#[derive(Clone, Default)]
+pub(crate) struct GfxHandler(Arc<AtomicU64>);
+
+impl GfxHandler {
+    pub(crate) fn epoch(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+}
 
 impl GraphicsPipelineHandler for GfxHandler {
-    fn capabilities_advertise(&mut self, _pdu: &CapabilitiesAdvertisePdu) {}
+    fn capabilities_advertise(&mut self, _pdu: &CapabilitiesAdvertisePdu) {
+        self.0.fetch_add(1, Ordering::Release);
+    }
+
+    fn on_close(&mut self) {
+        self.0.fetch_add(1, Ordering::Release);
+    }
 
     fn on_ready(&mut self, negotiated: &CapabilitySet) {
         info!(?negotiated, "Graphics pipeline ready");
@@ -245,7 +260,7 @@ impl GraphicsPipelineHandler for GfxHandler {
 
     fn max_frames_in_flight(&self) -> u32 {
         // Each uncompressed window strip is its own frame.
-        32
+        crate::controller::MAX_STRIPS_PER_BATCH
     }
 }
 

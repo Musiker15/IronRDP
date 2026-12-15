@@ -9,9 +9,11 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
+use anyhow::Context as _;
 use ironrdp_core::Encode as _;
-use ironrdp_dvc::encode_dvc_messages;
+use ironrdp_dvc::{DvcMessageBatch, encode_dvc_messages};
 use ironrdp_egfx::pdu::PixelFormat;
+use ironrdp_egfx::server::GraphicsPipelineServer;
 use ironrdp_pdu::geometry::ExclusiveRectangle;
 use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode};
 use ironrdp_pdu::window::{
@@ -22,17 +24,17 @@ use ironrdp_rail::{
     ClientStatusPdu, ExecutePdu, ExecuteResult, ExecuteResultPdu, GetApplicationIdResponsePdu, RailPdu, SystemCommand,
 };
 use ironrdp_server::{
-    EgfxServerMessage, GfxServerHandle, KeyboardEvent, MouseButton, MouseEvent, ServerEvent, WindowingOrders,
-    WindowingOrdersStatus,
+    GfxServerHandle, KeyboardEvent, MouseButton, MouseEvent, ServerEvent, WindowingOrders, WindowingOrdersStatus,
 };
 use ironrdp_svc::ChannelFlags;
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::time::Instant;
 use tracing::{debug, info, trace, warn};
 
 use crate::config::{Config, Publication};
 use crate::keymap::mac_keycode;
 use crate::native::{self, Bounds, Button, Capture, InputEvent, NativeWindow, Permissions, WindowAction};
+use crate::server::GfxHandler;
 use crate::test_pattern::{self, TestPattern};
 
 /// Time after the last application window closes before the connection ends, as Windows RemoteApp does.
@@ -42,10 +44,13 @@ const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const CAPTURE_EVERY: u32 = 2;
 /// Most bytes of window pixels in one graphics pipeline update, so a frame fits one uncompressed ZGFX segment.
 const MAX_REGION_BYTES: usize = 60 * 1024;
+/// Limit each transport write even when the client suspends frame acknowledgements.
+pub(crate) const MAX_STRIPS_PER_BATCH: u32 = 32;
 /// Most windows tracked at once; further windows are ignored until others close.
 const MAX_WINDOWS: usize = 64;
 /// Bound pending launches by the number of Execute Results we can send together.
 const MAX_RAIL_WRITES: usize = 4;
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// `WS_VISIBLE | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX`.
 const STYLE_DOCUMENT: u32 = 0x10CF_0000;
 /// `WS_VISIBLE | WS_POPUP`.
@@ -107,9 +112,16 @@ struct RemoteWindow {
     sent: Vec<u8>,
     /// Whether each horizontal strip of `sent` reached the client.
     valid: Vec<bool>,
+    next_strip: usize,
     missing_image_deadline: Option<Instant>,
     announced: Option<ShowState>,
     restore_bounds: Option<Bounds>,
+}
+
+struct GraphicsWrite {
+    epoch: u64,
+    deadline: Instant,
+    written: oneshot::Receiver<()>,
 }
 
 #[derive(Default)]
@@ -162,6 +174,10 @@ pub(crate) struct Controller {
     client_status: Option<ClientStatusPdu>,
     pending_executes: Vec<ExecutePdu>,
     gfx: Option<GfxServerHandle>,
+    pub(crate) gfx_handler: GfxHandler,
+    graphics_permit: Arc<Semaphore>,
+    pending_graphics: Option<GraphicsWrite>,
+    next_capture: Option<u32>,
     startup_deadline: Option<Instant>,
     permits: Arc<Semaphore>,
     /// Published applications by process, kept across connections.
@@ -195,6 +211,10 @@ impl Controller {
             client_status: None,
             pending_executes: Vec::new(),
             gfx: None,
+            gfx_handler: GfxHandler::default(),
+            graphics_permit: Arc::new(Semaphore::new(1)),
+            pending_graphics: None,
+            next_capture: None,
             startup_deadline: None,
             permits: Arc::new(Semaphore::new(MAX_RAIL_WRITES)),
             apps: HashMap::new(),
@@ -242,6 +262,11 @@ impl Controller {
                 }
                 _ => {}
             }
+            if self.desktop_hooked && !self.graphics_ready() {
+                warn!("RemoteApp graphics channel lost; disconnecting the client");
+                self.disconnect(ProtocolIndependentCode::RpcInitiatedDisconnect);
+                continue;
+            }
             match event {
                 Some(event) => self.handle(event).await,
                 None => self.poll().await,
@@ -271,6 +296,8 @@ impl Controller {
                         .expect("graphics pipeline lock poisoned")
                         .set_output_dimensions(width, height);
                     self.gfx = Some(handle);
+                    self.pending_graphics = None;
+                    self.next_capture = None;
                     self.startup_deadline = Some(deadline);
                     for window in self.windows.values_mut() {
                         window.surface = None;
@@ -322,6 +349,8 @@ impl Controller {
         self.client_status = None;
         self.pending_executes.clear();
         self.gfx = None;
+        self.pending_graphics = None;
+        self.next_capture = None;
         self.startup_deadline = None;
         self.desktop_hooked = false;
         self.had_window = false;
@@ -592,7 +621,7 @@ impl Controller {
             return;
         };
         let generation = self.generation;
-        let (completion, written) = tokio::sync::oneshot::channel();
+        let (completion, written) = oneshot::channel();
         let sent = events.send(ServerEvent::StaticChannelWithCompletion {
             name: ironrdp_pdu::gcc::ChannelName::from_static(&crate::rail::CHANNEL),
             payload,
@@ -827,7 +856,7 @@ impl Controller {
             return;
         }
         self.startup_deadline = None;
-        if self.events.is_none() {
+        if self.events.is_none() || !self.graphics_writable(Instant::now()) {
             return;
         }
 
@@ -877,8 +906,17 @@ impl Controller {
             }
         }
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        for orders in window_order_batches(self.window_orders(&current)) {
+        let deadline = Instant::now() + WRITE_TIMEOUT;
+        let orders = self.window_orders(&current);
+        // Issue surface deletions before the corresponding RAIL window deletions.
+        if !orders.is_empty()
+            && let Err(error) = self.send_graphics(Vec::new())
+        {
+            warn!(%error, "Could not delete graphics surfaces; disconnecting the client");
+            self.disconnect(ProtocolIndependentCode::RpcInitiatedDisconnect);
+            return;
+        }
+        for orders in window_order_batches(orders) {
             if current_generation() != self.generation {
                 self.reset_connection();
                 return;
@@ -942,10 +980,13 @@ impl Controller {
                 if window.announced.is_none() {
                     continue;
                 }
-                if let Some((surface, _, _)) = window.surface {
-                    self.with_gfx(|gfx| {
-                        gfx.delete_surface(surface);
-                    });
+                if let Some((surface, _, _)) = window.surface
+                    && let Some(handle) = &self.gfx
+                {
+                    handle
+                        .lock()
+                        .expect("graphics pipeline lock poisoned")
+                        .delete_surface(surface);
                 }
                 orders.push(WindowingOrder::Window(WindowOrder {
                     window_id: window.rail_id,
@@ -972,6 +1013,7 @@ impl Controller {
                     surface: None,
                     sent: Vec::new(),
                     valid: Vec::new(),
+                    next_strip: 0,
                     missing_image_deadline: None,
                     announced: None,
                     restore_bounds: None,
@@ -1116,7 +1158,7 @@ impl Controller {
             self.reset_connection();
             return;
         }
-        let captures = match result {
+        let mut captures = match result {
             Ok(captures) => captures,
             Err(error) => {
                 warn!(%error, "Window capture failed; disconnecting the client");
@@ -1141,23 +1183,45 @@ impl Controller {
                 return;
             }
         }
+        if !self.graphics_writable(now) {
+            return;
+        }
         if let Some(pattern) = &self.test_pattern
             && !pattern.minimized()
             && self.windows.contains_key(&test_pattern::WINDOW_ID)
         {
-            self.present(pattern.render());
+            captures.insert(0, pattern.render());
         }
-        for capture in captures {
-            self.present(capture);
+        // Resume at the first deferred window regardless of callback order.
+        if let Some(next) = self.next_capture.take() {
+            captures.sort_unstable_by_key(|capture| capture.id.wrapping_sub(next));
+        }
+        if let Err(error) = self.send_graphics(captures) {
+            warn!(%error, "Could not submit window pixels; disconnecting the client");
+            self.disconnect(ProtocolIndependentCode::RpcInitiatedDisconnect);
         }
     }
 
-    fn present(&mut self, capture: Capture) {
-        let (Ok(width), Ok(height)) = (u16::try_from(capture.width), u16::try_from(capture.height)) else {
-            return;
-        };
-        let Some(gfx) = self.gfx.clone() else { return };
-        let mut gfx = gfx.lock().expect("graphics pipeline lock poisoned");
+    fn graphics_writable(&mut self, now: Instant) -> bool {
+        if let Some(pending) = &mut self.pending_graphics {
+            match pending.written.try_recv() {
+                Ok(()) => {}
+                Err(oneshot::error::TryRecvError::Closed) if pending.epoch != self.gfx_handler.epoch() => {}
+                Err(oneshot::error::TryRecvError::Empty) if now < pending.deadline => return false,
+                Err(error) => {
+                    warn!(%error, "Graphics write failed or timed out; disconnecting the client");
+                    self.disconnect(ProtocolIndependentCode::RpcInitiatedDisconnect);
+                    return false;
+                }
+            }
+            self.pending_graphics = None;
+        }
+        self.graphics_permit.available_permits() != 0
+    }
+
+    fn send_graphics(&mut self, captures: Vec<Capture>) -> anyhow::Result<()> {
+        let Some(handle) = &self.gfx else { return Ok(()) };
+        let mut gfx = handle.lock().expect("graphics pipeline lock poisoned");
         // CapsAdvertise clears every surface and restarts numbering (MS-RDPEGFX 3.2.5.18).
         // Invalidate all mappings under the pipeline lock before any surface number can be reused.
         if gfx.surface_ids().next().is_none() {
@@ -1165,7 +1229,49 @@ impl Controller {
                 window.surface = None;
             }
         }
-        let Some(window) = self.windows.get_mut(&capture.id) else {
+        let mut remaining = MAX_STRIPS_PER_BATCH;
+        for capture in captures {
+            if remaining == 0 || gfx.should_backpressure() {
+                self.next_capture = Some(capture.id);
+                break;
+            }
+            if let Some(window) = self.windows.get_mut(&capture.id) {
+                Self::present(&mut gfx, window, capture, &mut remaining);
+            }
+        }
+        if !gfx.has_pending_output() {
+            return Ok(());
+        }
+        let permit = Arc::clone(&self.graphics_permit).try_acquire_owned()?;
+        let channel_id = gfx.channel_id().context("graphics channel closed")?;
+        let handler = self.gfx_handler.clone();
+        let epoch = handler.epoch();
+        let output = gfx.drain_output();
+        drop(gfx);
+        let messages = encode_dvc_messages(channel_id, output, ChannelFlags::empty())?;
+        let batch = DvcMessageBatch::try_new(channel_id, messages)?;
+        let generation = self.generation;
+        let (completion, written) = oneshot::channel();
+        self.events
+            .as_ref()
+            .context("server event loop unavailable")?
+            .send(ServerEvent::DynamicChannelWithCompletion {
+                batch,
+                completion,
+                permit,
+                is_current: Box::new(move || current_generation() == generation && handler.epoch() == epoch),
+            })
+            .map_err(|_| anyhow::anyhow!("server event loop stopped"))?;
+        self.pending_graphics = Some(GraphicsWrite {
+            epoch,
+            deadline: Instant::now() + WRITE_TIMEOUT,
+            written,
+        });
+        Ok(())
+    }
+
+    fn present(gfx: &mut GraphicsPipelineServer, window: &mut RemoteWindow, capture: Capture, remaining: &mut u32) {
+        let (Ok(width), Ok(height)) = (u16::try_from(capture.width), u16::try_from(capture.height)) else {
             return;
         };
 
@@ -1192,16 +1298,18 @@ impl Controller {
         if window.sent.len() != capture.bgrx.len() || window.valid.len() != strips {
             window.sent = vec![0; capture.bgrx.len()];
             window.valid = vec![false; strips];
+            window.next_strip = 0;
         }
-        let mut sent_any = false;
-        for strip in 0..strips {
+        // Continually changing upper rows must not starve the rest of a large window.
+        let start = window.next_strip;
+        for strip in (start..strips).chain(0..start) {
             let row_start = strip * rows_per_strip;
             let row_end = (row_start + rows_per_strip).min(height_rows);
             let range = row_start * row..row_end * row;
             if window.valid[strip] && window.sent[range.clone()] == capture.bgrx[range.clone()] {
                 continue;
             }
-            if gfx.should_backpressure() {
+            if *remaining == 0 || gfx.should_backpressure() {
                 break;
             }
             let region = ExclusiveRectangle {
@@ -1216,39 +1324,10 @@ impl Controller {
             }
             window.sent[range.clone()].copy_from_slice(&capture.bgrx[range]);
             window.valid[strip] = true;
-            sent_any = true;
+            window.next_strip = (strip + 1) % strips;
+            *remaining -= 1;
             trace!(window = capture.id, strip, "Sent window strip");
         }
-        if sent_any {
-            flush_gfx(&mut gfx, self.events.as_ref());
-        }
-    }
-
-    fn with_gfx(&self, f: impl FnOnce(&mut ironrdp_egfx::server::GraphicsPipelineServer)) {
-        if let Some(gfx) = &self.gfx {
-            let mut gfx = gfx.lock().expect("graphics pipeline lock poisoned");
-            f(&mut gfx);
-            flush_gfx(&mut gfx, self.events.as_ref());
-        }
-    }
-}
-
-fn flush_gfx(
-    gfx: &mut ironrdp_egfx::server::GraphicsPipelineServer,
-    events: Option<&mpsc::UnboundedSender<ServerEvent>>,
-) {
-    let Some(channel_id) = gfx.channel_id() else { return };
-    let output = gfx.drain_output();
-    if output.is_empty() {
-        return;
-    }
-    match encode_dvc_messages(channel_id, output, ChannelFlags::empty()) {
-        Ok(messages) => {
-            if let Some(events) = events {
-                let _ = events.send(ServerEvent::Egfx(EgfxServerMessage::SendMessages { messages }));
-            }
-        }
-        Err(error) => warn!(%error, "Failed to encode graphics pipeline output"),
     }
 }
 
@@ -1355,7 +1434,6 @@ mod tests {
     use ironrdp_dvc::pdu::{DrdynvcDataPdu, DrdynvcServerPdu};
     use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
     use ironrdp_egfx::pdu::{CapabilitiesV107Flags, CapabilitySet};
-    use ironrdp_egfx::server::GraphicsPipelineServer;
 
     use super::*;
 
@@ -1592,7 +1670,7 @@ mod tests {
         controller.client_status = Some(ClientStatusPdu { flags: 0 });
         let (events, rx) = mpsc::unbounded_channel();
         controller.events = Some(events);
-        let mut gfx = GraphicsPipelineServer::new(Box::new(crate::server::GfxHandler));
+        let mut gfx = GraphicsPipelineServer::new(Box::new(controller.gfx_handler.clone()));
         gfx.start(1).unwrap();
         let mut client = GraphicsPipelineClient::new(Box::new(Client), None);
         let initial = encode_vec(client.start(1).unwrap()[0].as_ref()).unwrap();
@@ -1854,7 +1932,7 @@ mod tests {
     #[tokio::test]
     async fn incomplete_graphics_negotiation_disconnects_without_launching() {
         let (mut controller, _client, mut rx) = connected_controller();
-        let mut gfx = GraphicsPipelineServer::new(Box::new(crate::server::GfxHandler));
+        let mut gfx = GraphicsPipelineServer::new(Box::new(controller.gfx_handler.clone()));
         gfx.start(1).unwrap();
         controller
             .handle(ControllerEvent::Graphics {
@@ -1882,6 +1960,22 @@ mod tests {
         ));
         assert!(rx.try_recv().is_err());
         assert!(controller.pending_executes.is_empty());
+    }
+
+    // oracle: mutant closing the graphics channel leaves the only client controlling a frozen desktop
+    #[tokio::test]
+    async fn losing_graphics_after_desktop_sync_ends_the_connection() {
+        let (mut controller, _client, mut output) = connected_controller();
+        controller.desktop_synchronized();
+        controller.gfx.as_ref().unwrap().lock().unwrap().close(1);
+        let (_tx, rx) = mpsc::channel(1);
+        let (_end, ended) = watch::channel(None);
+        tokio::select! {
+            _ = controller.run(rx, ended) => panic!("controller stopped"),
+            event = tokio::time::timeout(Duration::from_secs(1), output.recv()) => {
+                assert!(matches!(event, Ok(Some(ServerEvent::Disconnect(_)))));
+            }
+        }
     }
 
     // oracle: mutant a discarded snapshot lets the server send pixels for an unannounced window
@@ -1933,6 +2027,199 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(ServerEvent::Disconnect(_))));
     }
 
+    // oracle: mutant a stalled transport queues every capture when the client suspends acknowledgements
+    // oracle: spec MS-RDPEGFX §3.2.5.13 Processing an RDPGFX_FRAME_ACKNOWLEDGE_PDU message
+    #[test]
+    fn suspended_acknowledgements_do_not_bypass_transport_backpressure() {
+        use ironrdp_egfx::pdu::{FrameAcknowledgePdu, GfxPdu, QueueDepth};
+
+        let (mut controller, _client, mut rx) = connected_controller();
+        controller.window_orders(&[window(42, 0)]);
+        let capture = |value| Capture {
+            id: 42,
+            width: 1,
+            height: 1,
+            bgrx: vec![value; 4],
+        };
+        controller.finish_capture(Instant::now(), Ok(vec![capture(0)]));
+        let ServerEvent::DynamicChannelWithCompletion { completion, .. } = rx.try_recv().unwrap() else {
+            panic!("missing first graphics write");
+        };
+        completion.send(()).unwrap();
+        let suspend = encode_vec(&GfxPdu::FrameAcknowledge(FrameAcknowledgePdu {
+            frame_id: 0,
+            queue_depth: QueueDepth::Suspend,
+            total_frames_decoded: 1,
+        }))
+        .unwrap();
+        let gfx = controller.gfx.clone().unwrap();
+        gfx.lock().unwrap().process(1, &suspend).unwrap();
+        for value in 1..=64 {
+            controller.finish_capture(Instant::now(), Ok(vec![capture(value)]));
+        }
+        assert_eq!(gfx.lock().unwrap().frames_in_flight(), 0);
+        assert_eq!(rx.len(), 1, "only the stalled write should be pending");
+        let ServerEvent::DynamicChannelWithCompletion { completion, .. } = rx.try_recv().unwrap() else {
+            panic!("missing transport completion");
+        };
+        completion.send(()).unwrap();
+        controller.finish_capture(Instant::now(), Ok(vec![capture(64)]));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ServerEvent::DynamicChannelWithCompletion { .. })
+        ));
+    }
+
+    // oracle: mutant a stalled graphics write leaves input enabled against a frozen window
+    #[test]
+    fn stalled_graphics_write_disconnects_and_cancels_the_pending_pixels() {
+        let (mut controller, _client, mut rx) = connected_controller();
+        controller.window_orders(&[window(42, 0)]);
+        controller.desktop_synchronized();
+        let capture = || Capture {
+            id: 42,
+            width: 1,
+            height: 1,
+            bgrx: vec![0; 4],
+        };
+        controller.finish_capture(Instant::now(), Ok(vec![capture()]));
+        let ServerEvent::DynamicChannelWithCompletion { completion, .. } = rx.try_recv().unwrap() else {
+            panic!("missing graphics write");
+        };
+        controller.finish_capture(Instant::now() + Duration::from_secs(6), Ok(vec![capture()]));
+        assert!(matches!(rx.try_recv(), Ok(ServerEvent::Disconnect(_))));
+        assert!(completion.is_closed());
+        assert!(!controller.desktop_hooked);
+    }
+
+    // oracle: spec MS-RDPEGFX §3.2.5.10 Sending an RDPGFX_DELETE_SURFACE_PDU message
+    // oracle: mutant a resize or close leaves a mapped surface allocated on the client
+    #[tokio::test]
+    async fn resizing_then_closing_a_window_releases_the_clients_surfaces() {
+        let (mut controller, mut client, mut rx) = connected_controller();
+        let gfx = controller.gfx.clone().unwrap();
+        let mut previous = None;
+        for width in 1..=20 {
+            let mut document = window(42, 0);
+            document.bounds.width = width;
+            controller.window_orders(&[document]);
+            let capture = Capture {
+                id: 42,
+                width,
+                height: 1,
+                bgrx: vec![0; usize::try_from(width).unwrap() * 4],
+            };
+            controller.finish_capture(Instant::now(), Ok(vec![capture]));
+            deliver_graphics(&mut client, &gfx, rx.try_recv().unwrap());
+            let surfaces: Vec<_> = gfx.lock().unwrap().surface_ids().collect();
+            assert_eq!(surfaces.len(), 1);
+            if let Some(id) = previous {
+                assert!(client.get_surface(id).is_none());
+            }
+            assert_eq!(u32::from(client.drain_window_updates()[0].width), width);
+            previous = Some(surfaces[0]);
+        }
+        tokio::join!(controller.poll(), async {
+            deliver_graphics(&mut client, &gfx, rx.recv().await.unwrap());
+            assert!(matches!(rx.recv().await, Some(ServerEvent::WindowingOrders(_))));
+        });
+        assert!(client.get_surface(previous.unwrap()).is_none());
+        assert_eq!(gfx.lock().unwrap().surface_ids().count(), 0);
+    }
+
+    // oracle: mutant a changing first strip starves the bottom rows or the other window
+    #[test]
+    fn busy_windows_repaint_to_the_last_row_one_frame_at_a_time() {
+        let (mut controller, mut client, mut rx) = connected_controller();
+        controller.window_orders(&[window(42, 0), window(43, 0)]);
+        let gfx = controller.gfx.clone().unwrap();
+        gfx.lock().unwrap().set_max_frames_in_flight(1);
+        for value in 1..=4 {
+            let captures = [42, 43]
+                .into_iter()
+                .map(|id| Capture {
+                    id,
+                    width: 256,
+                    height: 61,
+                    bgrx: vec![value; 256 * 61 * 4],
+                })
+                .collect();
+            controller.finish_capture(Instant::now(), Ok(captures));
+            deliver_graphics(&mut client, &gfx, rx.try_recv().unwrap());
+        }
+        // A newly mapped surface can include blank rows in its first compositor update.
+        let windows: BTreeSet<_> = client
+            .drain_window_updates()
+            .into_iter()
+            .filter(|update| update.region.bottom == 61 && update.data[update.data.len() - 4] != 0)
+            .map(|update| update.window_id)
+            .collect();
+        assert_eq!(windows.len(), 2);
+    }
+
+    fn deliver_graphics(client: &mut GraphicsPipelineClient, gfx: &GfxServerHandle, event: ServerEvent) {
+        let ServerEvent::DynamicChannelWithCompletion { batch, completion, .. } = event else {
+            panic!("expected a graphics write");
+        };
+        let mut payload = Vec::new();
+        let mut length = 0;
+        for message in batch.into_messages() {
+            let packet = decode::<DrdynvcServerPdu>(&message.encode_unframed_pdu().unwrap()).unwrap();
+            match packet {
+                DrdynvcServerPdu::Data(DrdynvcDataPdu::DataFirst(first)) => {
+                    length = usize::try_from(first.length()).unwrap();
+                    payload = first.into_data();
+                }
+                DrdynvcServerPdu::Data(DrdynvcDataPdu::Data(data)) => payload.extend_from_slice(data.data()),
+                _ => panic!("expected graphics data"),
+            }
+            if payload.len() < length {
+                continue;
+            }
+            for reply in client.process(1, &payload).unwrap() {
+                gfx.lock()
+                    .unwrap()
+                    .process(1, &encode_vec(reply.as_ref()).unwrap())
+                    .unwrap();
+            }
+            payload.clear();
+            length = 0;
+        }
+        assert!(payload.is_empty());
+        completion.send(()).unwrap();
+    }
+
+    // oracle: spec MS-RDPEGFX §3.2.5.18 Processing an RDPGFX_CAPS_ADVERTISE_PDU message
+    #[test]
+    fn graphics_reset_retires_an_unwritten_batch_before_surface_ids_restart() {
+        let (mut controller, mut client, mut rx) = connected_controller();
+        controller.window_orders(&[window(42, 0)]);
+        let capture = || Capture {
+            id: 42,
+            width: 1,
+            height: 1,
+            bgrx: vec![1, 2, 3, 0],
+        };
+        controller.finish_capture(Instant::now(), Ok(vec![capture()]));
+        {
+            let ServerEvent::DynamicChannelWithCompletion { is_current, .. } = rx.try_recv().unwrap() else {
+                panic!("missing initial graphics write");
+            };
+            assert!(is_current());
+            let advertise = encode_vec(&client.request_protocol_reset().unwrap()).unwrap();
+            let mut gfx = controller.gfx.as_ref().unwrap().lock().unwrap();
+            for message in gfx.process(1, &advertise).unwrap() {
+                client.process(1, &encode_vec(message.as_ref()).unwrap()).unwrap();
+            }
+            assert!(!is_current());
+        }
+        controller.finish_capture(Instant::now(), Ok(vec![capture()]));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ServerEvent::DynamicChannelWithCompletion { .. })
+        ));
+    }
+
     // oracle: spec MS-RDPEGFX §3.2.5.18 Processing an RDPGFX_CAPS_ADVERTISE_PDU message
     // oracle: spec MS-RDPEGFX §2.2.2.20 RDPGFX_MAP_SURFACE_TO_WINDOW_PDU
     #[test]
@@ -1960,23 +2247,17 @@ mod tests {
                 }
             }
             assert!(client.is_active());
-            for id in native_ids {
-                controller.present(Capture {
+            let captures = native_ids
+                .into_iter()
+                .map(|id| Capture {
                     id,
                     width: 1,
                     height: 1,
                     bgrx: vec![1, 2, u8::try_from(id).unwrap(), 0],
-                });
-            }
-            while let Ok(ServerEvent::Egfx(EgfxServerMessage::SendMessages { messages })) = rx.try_recv() {
-                for message in messages {
-                    let packet = decode::<DrdynvcServerPdu>(&message.encode_unframed_pdu().unwrap()).unwrap();
-                    let DrdynvcServerPdu::Data(DrdynvcDataPdu::Data(data)) = packet else {
-                        panic!("expected a single DVC packet for a one-pixel update");
-                    };
-                    client.process(1, data.data()).unwrap();
-                }
-            }
+                })
+                .collect();
+            controller.finish_capture(Instant::now(), Ok(captures));
+            deliver_graphics(&mut client, controller.gfx.as_ref().unwrap(), rx.try_recv().unwrap());
             let pixels: BTreeMap<_, _> = client
                 .drain_window_updates()
                 .into_iter()
