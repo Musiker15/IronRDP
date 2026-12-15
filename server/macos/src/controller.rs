@@ -306,6 +306,7 @@ impl Controller {
         self.gfx = None;
         self.startup_deadline = None;
         self.desktop_hooked = false;
+        self.had_window = false;
         self.grace_deadline = None;
         for window in self.windows.values_mut() {
             window.announced = None;
@@ -861,7 +862,7 @@ impl Controller {
         if !self.desktop_hooked {
             self.desktop_synchronized();
         }
-        self.update_grace(!current.is_empty() || self.test_pattern.is_some());
+        self.update_grace(Instant::now(), !current.is_empty() || self.test_pattern.is_some());
 
         self.poll_count = self.poll_count.wrapping_add(1);
         if self.poll_count.is_multiple_of(CAPTURE_EVERY) {
@@ -1027,7 +1028,7 @@ impl Controller {
         orders
     }
 
-    fn update_grace(&mut self, any_window: bool) {
+    fn update_grace(&mut self, now: Instant, any_window: bool) {
         if any_window {
             self.had_window = true;
             if self.grace_deadline.take().is_some() {
@@ -1044,17 +1045,11 @@ impl Controller {
                     seconds = LAST_WINDOW_GRACE.as_secs(),
                     "Last application window closed; starting grace period"
                 );
-                self.grace_deadline = Some(Instant::now() + LAST_WINDOW_GRACE);
+                self.grace_deadline = Some(now + LAST_WINDOW_GRACE);
             }
-            Some(deadline) if Instant::now() >= deadline => {
+            Some(deadline) if now >= deadline => {
                 info!("Grace period expired; disconnecting the client without ending applications");
-                self.had_window = false;
-                self.grace_deadline = None;
-                if let Some(events) = &self.events {
-                    let _ = events.send(ServerEvent::Disconnect(ErrorInfo::ProtocolIndependentCode(
-                        ProtocolIndependentCode::RpcInitiatedDisconnect,
-                    )));
-                }
+                self.disconnect(ProtocolIndependentCode::RpcInitiatedDisconnect);
             }
             Some(_) => {}
         }
@@ -1734,6 +1729,27 @@ mod tests {
             decode::<RailPdu>(&payload).unwrap(),
             RailPdu::ExecuteResult(ExecuteResultPdu { result: ExecuteResult::Ok, executable, .. }) if executable == "||pattern"
         ));
+    }
+
+    // oracle: mutant reconnecting during last-window grace disconnects a new client before its first launch
+    #[test]
+    fn empty_reconnect_does_not_inherit_last_window_grace() {
+        let (mut controller, _client, mut rx) = connected_controller();
+        let now = Instant::now();
+        controller.desktop_synchronized();
+        controller.update_grace(now, true);
+        controller.update_grace(now, false);
+        controller.reset_connection();
+        controller.desktop_synchronized();
+        controller.update_grace(now, false);
+        controller.update_grace(now + Duration::from_secs(21), false);
+        assert!(rx.try_recv().is_err());
+
+        let later = now + Duration::from_secs(22);
+        controller.update_grace(later, true);
+        controller.update_grace(later, false);
+        controller.update_grace(later + Duration::from_secs(20), false);
+        assert!(matches!(rx.try_recv(), Ok(ServerEvent::Disconnect(_))));
     }
 
     // oracle: mutant a graphics handle without a capability exchange holds the only connection indefinitely

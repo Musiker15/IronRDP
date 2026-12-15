@@ -36,6 +36,7 @@ The server sends 16×16 and 32×32 application icons for document windows when a
 Maximize fits a resizable window to the main display's work area without switching Spaces.
 Restore returns it to its previous bounds, even after reconnecting to the same server process.
 When the last published window closes, the server disconnects the client after 20 seconds; it never logs the user out.
+Opening another window cancels the countdown, and a new connection starts without one.
 
 ## Permissions
 
