@@ -113,26 +113,44 @@ struct RemoteWindow {
 }
 
 #[derive(Default)]
-struct PressedKeys(BTreeSet<u16>);
+struct PressedKeys {
+    physical: BTreeSet<u16>,
+    // Quartz posts all Unicode input on the same virtual key.
+    unicode_release: Option<InputEvent>,
+}
 
 impl PressedKeys {
-    fn record(&mut self, keycode: u16, pressed: bool) {
-        if pressed {
-            self.0.insert(keycode);
-        } else {
-            self.0.remove(&keycode);
+    fn record(&mut self, event: InputEvent) {
+        match event {
+            InputEvent::Key { keycode, pressed: true } => {
+                self.physical.insert(keycode);
+            }
+            InputEvent::Key {
+                keycode,
+                pressed: false,
+            } => {
+                self.physical.remove(&keycode);
+            }
+            InputEvent::Unicode { units, len, pressed } => {
+                self.unicode_release = pressed.then_some(InputEvent::Unicode {
+                    units,
+                    len,
+                    pressed: false,
+                });
+            }
+            _ => {}
         }
     }
 
-    fn release_events(&self) -> Vec<InputEvent> {
-        self.0
+    fn release_events(&self) -> impl Iterator<Item = InputEvent> + '_ {
+        self.physical
             .iter()
             .copied()
             .map(|keycode| InputEvent::Key {
                 keycode,
                 pressed: false,
             })
-            .collect()
+            .chain(self.unicode_release)
     }
 }
 
@@ -160,7 +178,7 @@ pub(crate) struct Controller {
     grace_deadline: Option<Instant>,
     pressed_buttons: u8,
     pressed_keys: PressedKeys,
-    high_surrogate: Option<u16>,
+    high_surrogates: [Option<u16>; 2],
     pointer: (u16, u16),
     reported_missing_input: bool,
     poll_count: u32,
@@ -190,7 +208,7 @@ impl Controller {
             grace_deadline: None,
             pressed_buttons: 0,
             pressed_keys: PressedKeys::default(),
-            high_surrogate: None,
+            high_surrogates: [None; 2],
             pointer: (0, 0),
             reported_missing_input: false,
             poll_count: 0,
@@ -317,7 +335,7 @@ impl Controller {
         }
         self.z_order.clear();
         self.active_window = MonitoredDesktop::NO_ACTIVE_WINDOW;
-        self.high_surrogate = None;
+        self.high_surrogates = [None; 2];
         self.reported_missing_input = false;
     }
 
@@ -601,20 +619,18 @@ impl Controller {
             }
             KeyboardEvent::UnicodePressed(unit) | KeyboardEvent::UnicodeReleased(unit) => {
                 let pressed = matches!(event, KeyboardEvent::UnicodePressed(_));
+                // Key-down and key-up each carry their own UTF-16 sequence.
+                let pending = &mut self.high_surrogates[usize::from(pressed)];
                 if (0xD800..0xDC00).contains(&unit) {
-                    if pressed {
-                        self.high_surrogate = Some(unit);
-                    }
+                    *pending = Some(unit);
                     return;
                 }
+                let high = pending.take();
                 let (units, len) = if (0xDC00..0xE000).contains(&unit) {
-                    let Some(high) = self.high_surrogate.filter(|_| pressed).or(self.high_surrogate) else {
+                    let Some(high) = high else {
                         warn!("Dropping an unpaired low surrogate");
                         return;
                     };
-                    if !pressed {
-                        self.high_surrogate = None;
-                    }
                     ([high, unit], 2)
                 } else {
                     ([unit, 0], 1)
@@ -623,12 +639,11 @@ impl Controller {
             }
             KeyboardEvent::Synchronize(_) => return,
         };
-        if let InputEvent::Key {
-            keycode,
-            pressed: false,
-        } = input
-        {
-            if self.pressed_keys.0.contains(&keycode) {
+        if matches!(
+            input,
+            InputEvent::Key { pressed: false, .. } | InputEvent::Unicode { pressed: false, .. }
+        ) {
+            if self.pressed_keys.release_events().any(|release| release == input) {
                 self.post(input);
             }
             return;
@@ -744,8 +759,8 @@ impl Controller {
                 warn!(%error, "Input injection failed");
                 self.reported_missing_input = true;
             }
-        } else if let InputEvent::Key { keycode, pressed } = input {
-            self.pressed_keys.record(keycode, pressed);
+        } else {
+            self.pressed_keys.record(input);
         }
     }
 
@@ -1350,6 +1365,20 @@ mod tests {
         assert!(controller.test_pattern.as_ref().unwrap().render().bgrx == before);
     }
 
+    // oracle: mutant a second low surrogate reuses a completed pair and produces a phantom key press
+    #[test]
+    fn unicode_press_consumes_its_high_surrogate_once() {
+        let mut controller = controller();
+        controller.test_pattern = Some(TestPattern::new());
+        let before = controller.test_pattern.as_ref().unwrap().render();
+        controller.on_keyboard(KeyboardEvent::UnicodePressed(0xD83E));
+        controller.on_keyboard(KeyboardEvent::UnicodePressed(0xDDEA));
+        let after_pair = controller.test_pattern.as_ref().unwrap().render();
+        assert!(before.bgrx != after_pair.bgrx);
+        controller.on_keyboard(KeyboardEvent::UnicodePressed(0xDDEA));
+        assert!(controller.test_pattern.as_ref().unwrap().render().bgrx == after_pair.bgrx);
+    }
+
     // oracle: spec MS-RDPERP §2.2.2.6.3 Client System Command PDU and §2.2.1.3.1.2.1 New or Existing Window
     #[tokio::test]
     async fn repeated_maximize_preserves_the_original_window_across_reconnect() {
@@ -1899,14 +1928,25 @@ mod tests {
         assert_eq!(topmost_first_window_ids(&windows), [2, 1]);
     }
 
+    // oracle: reference Quartz HID and combined session state retain virtual key 0 after a Unicode press
     #[test]
-    // oracle: scaffold
-    fn pressed_key_state_generates_a_key_up_event() {
+    fn disconnect_releases_held_unicode_and_physical_keys() {
         let mut pressed = PressedKeys::default();
-        pressed.record(0x38, true);
+        pressed.record(InputEvent::Key {
+            keycode: 0x38,
+            pressed: true,
+        });
+        let unicode = |pressed| InputEvent::Unicode {
+            units: [0xD83E, 0xDDEA],
+            len: 2,
+            pressed,
+        };
+        pressed.record(unicode(true));
+        assert!(pressed.release_events().any(|event| event == unicode(false)));
 
+        pressed.record(unicode(false));
         assert_eq!(
-            pressed.release_events(),
+            pressed.release_events().collect::<Vec<_>>(),
             vec![InputEvent::Key {
                 keycode: 0x38,
                 pressed: false,

@@ -52,7 +52,8 @@ The server uses the main display and interprets mouse coordinates in display poi
 An obscured window can still appear in full on the client.
 The server drops clicks and scrolling when Accessibility cannot confirm the published process at the pointer.
 Move the window clear of the obstruction before retrying.
-If the input queue cannot accept a key or mouse button release, the server disconnects the client and releases held input.
+On disconnect, the server releases held physical keys, Unicode input, and mouse buttons.
+If the input queue cannot accept a release, the server disconnects the client to trigger that cleanup.
 These checks do not isolate the shared desktop: focus and stacking can change between a check and the Quartz event.
 Scancode input maps physical key positions rather than translating through the active keyboard layout.
 RDP Unicode input is supported, but input methods and keyboard-layout compatibility have not been validated.
