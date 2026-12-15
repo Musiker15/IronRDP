@@ -518,7 +518,7 @@ impl Controller {
                 }
                 let tx = self.tx.clone();
                 let generation = self.generation;
-                tokio::spawn(async move {
+                tokio::task::spawn_local(async move {
                     let result = native::launch(&bundle_id).await;
                     let _ = tx
                         .send(ControllerEvent::Launched {

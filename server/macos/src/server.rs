@@ -17,6 +17,7 @@ use ironrdp_server::{
     RdpServerInputHandler, ServerError, ServerErrorExt as _, ServerErrorKind, ServerEvent, ServerEventSender,
     ServerResult, TlsIdentityCtx,
 };
+use objc2::rc::autoreleasepool;
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
@@ -122,8 +123,10 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     server.set_credentials(Some(credentials));
 
     info!(%bind, width, height, aliases = ?config.publications.keys().collect::<Vec<_>>(), "Serving RemoteApp");
-    local
-        .run_until(async move { server.run().await })
+    // Tokio has no AppKit event loop to drain temporary objects from window and application lookups.
+    // Limit the pool to one poll so it never spans a suspension.
+    let mut running = core::pin::pin!(local.run_until(server.run()));
+    core::future::poll_fn(|cx| autoreleasepool(|_| running.as_mut().poll(cx)))
         .await
         .context("RDP server failed")
 }
