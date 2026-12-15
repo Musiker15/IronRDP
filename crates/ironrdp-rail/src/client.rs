@@ -267,7 +267,7 @@ impl RailClient {
             return;
         }
         self.state = RailState::WaitingForHandshake;
-        self.desktop_synchronized = false;
+        self.desktop_sync = DesktopSync::Waiting;
         self.pending_executes.clear();
     }
 

@@ -5039,6 +5039,48 @@ fn rail_request(
     }
 }
 
+fn synchronize_rail_desktop(
+    active_stage: &mut ActiveStage,
+    outputs: &[ActiveStageOutput],
+    release_deadline: &mut Option<tokio::time::Instant>,
+) -> SessionResult<Option<crate::svc_transport::Outgoing>> {
+    use ironrdp_pdu::window::{DesktopOrder, WindowingOrder};
+
+    // MS-RDPERP 3.3.5.1.8 brackets the snapshot, which may span several updates.
+    let Some(rail) = active_stage.get_svc_processor_mut::<RailClient>() else {
+        return Ok(None);
+    };
+    let mut completed = false;
+    for output in outputs {
+        let ActiveStageOutput::WindowingOrders(orders) = output else {
+            continue;
+        };
+        for order in orders {
+            let WindowingOrder::Desktop(DesktopOrder::ActivelyMonitored(desktop)) = order else {
+                continue;
+            };
+            if desktop.arc_began {
+                *release_deadline = None;
+                rail.begin_desktop_synchronization();
+                completed = false;
+            } else if desktop.arc_completed {
+                *release_deadline = None;
+                completed = true;
+            }
+        }
+    }
+    if !completed {
+        return Ok(None);
+    }
+    let Some((messages, route)) =
+        crate::svc_transport::with_rail(active_stage, RailClient::complete_desktop_synchronization)
+    else {
+        return Ok(None);
+    };
+    let messages = messages.map_err(|error| ironrdp_session::custom_err!("RAIL", error))?;
+    route.encode(active_stage, messages.into())
+}
+
 #[cfg(feature = "rdpdr")]
 fn poll_deferred_rdpdr_output(active_stage: &mut ActiveStage) -> SessionResult<Option<crate::svc_transport::Outgoing>> {
     let Some((messages, route)) =
@@ -6110,6 +6152,17 @@ async fn active_session(
             iteration.reply_tunnel = None;
         }
 
+        if !shutting_down
+            && crate::svc_transport::push(
+                synchronize_rail_desktop(&mut active_stage, &iteration.outputs, &mut rail_queue_release_deadline)?,
+                &mut iteration.outputs,
+                &mut iteration.dvc_batch,
+                &mut iteration.more_dvc_batches,
+            )
+        {
+            iteration.reply_tunnel = None;
+        }
+
         // UNTESTED: drive changes made before the server opens the RDPDR dynamic channel reach the server once it does.
         #[cfg(feature = "rdpdr")]
         if !pending_drive_changes.is_empty()
@@ -6247,41 +6300,6 @@ async fn active_session(
             {
                 let frame = active_stage.process_svc_processor_messages(messages)?;
                 iteration.outputs.push(ActiveStageOutput::ResponseFrame(frame));
-            }
-        }
-
-        // MS-RDPERP 3.3.5.1.8 brackets the snapshot, which may span several updates.
-        // Keep the timed fallback only for servers that never signal synchronization.
-        if !shutting_down && let Some(rail) = active_stage.get_svc_processor_mut::<RailClient>() {
-            use ironrdp_pdu::window::{DesktopOrder, WindowingOrder};
-
-            let mut completed = false;
-            for output in &iteration.outputs {
-                let ActiveStageOutput::WindowingOrders(orders) = output else {
-                    continue;
-                };
-                for order in orders {
-                    let WindowingOrder::Desktop(DesktopOrder::ActivelyMonitored(desktop)) = order else {
-                        continue;
-                    };
-                    if desktop.arc_began {
-                        rail.begin_desktop_synchronization();
-                        rail_queue_release_deadline = None;
-                        completed = false;
-                    } else if desktop.arc_completed {
-                        rail_queue_release_deadline = None;
-                        completed = true;
-                    }
-                }
-            }
-            if completed {
-                let messages = rail
-                    .complete_desktop_synchronization()
-                    .map_err(|error| ironrdp_session::custom_err!("RAIL", error))?;
-                let frame = active_stage.process_svc_processor_messages(messages)?;
-                if !frame.is_empty() {
-                    iteration.outputs.push(ActiveStageOutput::ResponseFrame(frame));
-                }
             }
         }
 
@@ -7232,6 +7250,17 @@ pub(crate) fn __test_process_clipboard_message(
     event: ClipboardMessage,
 ) -> SessionResult<(Option<DvcMessageBatch>, Vec<ActiveStageOutput>)> {
     let iteration = ActiveSessionIteration::channel(process_clipboard_message(active_stage, event)?);
+    Ok((iteration.dvc_batch, iteration.outputs))
+}
+
+#[cfg(all(feature = "__test", feature = "rail-dvc"))]
+#[doc(hidden)]
+pub fn __test_rail_desktop_orders(
+    active_stage: &mut ActiveStage,
+    orders: Vec<ironrdp_pdu::window::WindowingOrder>,
+) -> SessionResult<(Option<DvcMessageBatch>, Vec<ActiveStageOutput>)> {
+    let input = [ActiveStageOutput::WindowingOrders(orders)];
+    let iteration = ActiveSessionIteration::channel(synchronize_rail_desktop(active_stage, &input, &mut None)?);
     Ok((iteration.dvc_batch, iteration.outputs))
 }
 

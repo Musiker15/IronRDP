@@ -158,6 +158,10 @@ pub fn __test_pump_rail_dvc(
     Ok((dvc_batch, outputs))
 }
 
+#[cfg(all(feature = "__test", feature = "rail-dvc"))]
+#[doc(hidden)]
+pub use rdp::__test_rail_desktop_orders;
+
 /// An input channel whose queue of ordered protocol events, which Remote Assistance control requests use, stays open.
 #[cfg(feature = "__test")]
 #[doc(hidden)]
