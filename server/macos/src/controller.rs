@@ -748,14 +748,41 @@ impl Controller {
         }
     }
 
-    async fn poll(&mut self) {
-        self.apps.retain(|pid, app| {
-            let running = native::is_running(*pid, &app.bundle_id);
-            if !running {
-                info!(bundle_id = app.bundle_id, pid, "Published application exited");
+    async fn refresh_applications(&mut self, mut running: impl FnMut(i32, &str) -> Option<bool>) {
+        // Retry an incomplete AppKit snapshot before dispatching input or capturing windows.
+        for retry in [false, true] {
+            let mut missing = false;
+            self.apps.retain(|pid, app| match running(*pid, &app.bundle_id) {
+                Some(true) => true,
+                Some(false) => {
+                    info!(
+                        bundle_id = app.bundle_id,
+                        pid, "Published application exited or changed identity"
+                    );
+                    false
+                }
+                None if !retry => {
+                    debug!(pid, "Application identity unavailable; retrying");
+                    missing = true;
+                    true
+                }
+                None => {
+                    info!(
+                        bundle_id = app.bundle_id,
+                        pid, "Application no longer identifiable; unpublishing"
+                    );
+                    false
+                }
+            });
+            if !missing {
+                break;
             }
-            running
-        });
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    }
+
+    async fn poll(&mut self) {
+        self.refresh_applications(native::is_running).await;
         let graphics_ready = self.graphics_ready();
         if self.client_status.is_none() || !graphics_ready {
             if self.startup_deadline.is_some_and(|deadline| deadline <= Instant::now()) {
@@ -1505,6 +1532,54 @@ mod tests {
                 assert!(matches!(event, Ok(Some(ServerEvent::Disconnect(_)))));
             }
         }
+    }
+
+    // oracle: mutant a transient AppKit lookup failure removes a live publication or keeps an unidentified one
+    #[tokio::test]
+    async fn missing_appkit_snapshot_keeps_only_reconfirmed_publications() {
+        use ironrdp_rail::GetApplicationIdRequestPdu;
+
+        let (mut controller, _client, mut rx) = connected_controller();
+        let mut documents = [window(42, 0), window(43, 0), window(44, 0)];
+        for (document, pid) in documents.iter_mut().zip(1..) {
+            document.pid = pid;
+            controller.apps.insert(
+                pid,
+                PublishedApp {
+                    bundle_id: format!("org.example.App{pid}"),
+                    icons: None,
+                },
+            );
+        }
+        controller.window_orders(&documents);
+        controller.desktop_synchronized();
+        let mut live = [None, Some(true)].into_iter();
+        controller
+            .refresh_applications(|pid, _| match pid {
+                1 => live.next().flatten(),
+                2 => None,
+                _ => Some(false),
+            })
+            .await;
+        for document in &documents {
+            let window_id = controller.windows[&document.id].rail_id;
+            controller
+                .on_rail(RailPdu::GetApplicationIdRequest(GetApplicationIdRequestPdu {
+                    window_id,
+                }))
+                .await;
+        }
+        let ServerEvent::StaticChannelWithCompletion { payload, .. } = rx.try_recv().unwrap() else {
+            panic!("expected a response for the live application");
+        };
+        assert_eq!(
+            decode::<RailPdu>(&payload).unwrap(),
+            RailPdu::GetApplicationIdResponse(GetApplicationIdResponsePdu {
+                window_id: controller.windows[&42].rail_id,
+                application_id: "org.example.App1".into(),
+            })
+        );
+        assert!(rx.try_recv().is_err());
     }
 
     // oracle: spec MS-RDPERP §3.3.5.2.7.1 Processing the Get Application ID PDU

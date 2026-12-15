@@ -393,12 +393,13 @@ pub(crate) fn running_pid(bundle_id: &str) -> Option<i32> {
         .map(|app| app.processIdentifier())
 }
 
-/// Reused process IDs must not publish a different application.
-pub(crate) fn is_running(pid: i32, bundle_id: &str) -> bool {
-    running_application(pid)
-        .filter(|app| !app.isTerminated())
-        .and_then(|app| app.bundleIdentifier())
-        .is_some_and(|id| id.to_string().eq_ignore_ascii_case(bundle_id))
+/// Returns `None` if AppKit cannot identify the process.
+pub(crate) fn is_running(pid: i32, bundle_id: &str) -> Option<bool> {
+    let app = running_application(pid)?;
+    if app.isTerminated() {
+        return Some(false);
+    }
+    Some(app.bundleIdentifier()?.to_string().eq_ignore_ascii_case(bundle_id))
 }
 
 fn running_application(pid: i32) -> Option<Retained<NSRunningApplication>> {
