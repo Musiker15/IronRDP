@@ -19,8 +19,8 @@ use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication, NSScre
 use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{CFArray, CFBoolean, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
-    CGBitmapContextCreate, CGColorSpace, CGContext, CGDataProvider, CGDisplayBounds, CGEvent, CGEventTapLocation,
-    CGEventType, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, CGMainDisplayID, CGMouseButton,
+    CGBitmapContextCreate, CGColorSpace, CGContext, CGDataProvider, CGDisplayBounds, CGEvent, CGEventFlags,
+    CGEventTapLocation, CGEventType, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, CGMainDisplayID, CGMouseButton,
     CGPreflightPostEventAccess, CGPreflightScreenCaptureAccess, CGScrollEventUnit, CGWindowListCopyWindowInfo,
     CGWindowListCreate, CGWindowListOption, kCGNullWindowID, kCGWindowBounds, kCGWindowIsOnscreen, kCGWindowLayer,
     kCGWindowName, kCGWindowNumber, kCGWindowOwnerPID,
@@ -727,7 +727,11 @@ pub(crate) enum InputEvent {
 }
 
 /// Posts `event` to the session's event stream.
-pub(crate) fn post_input(event: InputEvent, pressed_buttons: &mut u8) -> anyhow::Result<()> {
+pub(crate) fn post_input(
+    event: InputEvent,
+    pressed_buttons: &mut u8,
+    release_flags: Option<&mut CGEventFlags>,
+) -> anyhow::Result<()> {
     ensure!(
         Permissions::query().post_events,
         "event posting permission is not granted"
@@ -787,6 +791,12 @@ pub(crate) fn post_input(event: InputEvent, pressed_buttons: &mut u8) -> anyhow:
         } else {
             *pressed_buttons &= !bit;
         }
+    }
+    if let Some(flags) = release_flags {
+        // Quartz can snapshot modifiers before an earlier key-up takes effect.
+        // A disconnect release must never reassert a modifier already released in this batch.
+        *flags &= CGEvent::flags(Some(&event));
+        CGEvent::set_flags(Some(&event), *flags);
     }
     CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
     Ok(())

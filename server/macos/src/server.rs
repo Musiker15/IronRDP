@@ -17,11 +17,11 @@ use ironrdp_server::{
     RdpServerInputHandler, ServerError, ServerErrorExt as _, ServerErrorKind, ServerEvent, ServerEventSender,
     ServerResult, TlsIdentityCtx,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
 use crate::config::{self, Action, Config, HELP};
-use crate::controller::{Controller, ControllerEvent, current_generation};
+use crate::controller::{ConnectionEnd, Controller, ControllerEvent, current_generation};
 use crate::native::{self, Permissions};
 use crate::rail::RailFactory;
 
@@ -99,23 +99,24 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     let config = Arc::new(config);
 
     let (tx, rx) = mpsc::channel(CONTROLLER_QUEUE);
+    let (end, ended) = watch::channel(None);
     let controller = Controller::new(Arc::clone(&config), tx.clone());
     let local = tokio::task::LocalSet::new();
-    local.spawn_local(controller.run(rx));
+    local.spawn_local(controller.run(rx, ended));
 
     let (width, height) = native::main_display_size();
     let mut server = RdpServer::builder()
         .with_addr(bind)
         .with_hybrid(acceptor, identity.pub_key)
-        .with_input_handler(Input(tx.clone()))
+        .with_input_handler(Input(tx.clone(), end.clone()))
         .with_display_handler(Display {
             tx: tx.clone(),
             size: DesktopSize { width, height },
         })
         .with_remote_app(Some(remote_app_capabilities()))
         .with_static_channel_factory(Box::new(RailFactory { controller: tx.clone() }))
-        .with_gfx_factory(Some(Box::new(Gfx(tx.clone()))))
-        .with_connection_handler(Some(Box::new(Connections(tx))))
+        .with_gfx_factory(Some(Box::new(Gfx(tx))))
+        .with_connection_handler(Some(Box::new(Connections(end))))
         .with_connection_policy(ConnectionPolicy::Reject)
         .build();
     server.set_credentials(Some(credentials));
@@ -140,19 +141,34 @@ fn remote_app_capabilities() -> RemoteAppCapabilities {
     }
 }
 
-struct Input(mpsc::Sender<ControllerEvent>);
+pub(crate) struct Input(
+    pub(crate) mpsc::Sender<ControllerEvent>,
+    pub(crate) watch::Sender<Option<ConnectionEnd>>,
+);
+
+impl Input {
+    fn send(&self, event: ControllerEvent) {
+        if let Err(error) = self.0.try_send(event) {
+            match error.into_inner() {
+                ControllerEvent::Keyboard(KeyboardEvent::Released { .. } | KeyboardEvent::UnicodeReleased(_))
+                | ControllerEvent::Mouse(MouseEvent::Button { pressed: false, .. }) => {
+                    warn!("Controller missed an input release; disconnecting the client");
+                    self.1
+                        .send_replace(Some(ConnectionEnd::LostRelease(current_generation())));
+                }
+                _ => warn!("Controller is backlogged; dropping input"),
+            }
+        }
+    }
+}
 
 impl RdpServerInputHandler for Input {
     fn keyboard(&mut self, event: KeyboardEvent) {
-        if self.0.try_send(ControllerEvent::Keyboard(event)).is_err() {
-            warn!("Controller is backlogged; dropping keyboard input");
-        }
+        self.send(ControllerEvent::Keyboard(event));
     }
 
     fn mouse(&mut self, event: MouseEvent) {
-        if self.0.try_send(ControllerEvent::Mouse(event)).is_err() {
-            warn!("Controller is backlogged; dropping mouse input");
-        }
+        self.send(ControllerEvent::Mouse(event));
     }
 }
 
@@ -230,7 +246,7 @@ impl GraphicsPipelineHandler for GfxHandler {
     }
 }
 
-struct Connections(mpsc::Sender<ControllerEvent>);
+struct Connections(watch::Sender<Option<ConnectionEnd>>);
 
 impl ConnectionHandler for Connections {
     fn on_client_info(&mut self, flags: ClientInfoFlags) -> ServerResult<()> {
@@ -261,15 +277,8 @@ impl ConnectionHandler for Connections {
         error: Option<&ServerError>,
     ) -> PostConnectionAction {
         info!(%peer, ?duration, error = error.map(ToString::to_string), "Connection ended");
-        if self
-            .0
-            .try_send(ControllerEvent::Disconnected {
-                generation: current_generation(),
-            })
-            .is_err()
-        {
-            warn!("Controller did not receive the disconnect");
-        }
+        self.0
+            .send_replace(Some(ConnectionEnd::Disconnected(current_generation())));
         PostConnectionAction::Continue
     }
 }
@@ -281,7 +290,7 @@ mod tests {
     // oracle: spec MS-RDPBCGR §2.2.1.11.1.1 Info Packet and MS-RDPERP §3.3.5.1.3 Processing Client Info PDU
     #[test]
     fn enhanced_only_server_requires_both_client_info_flags() {
-        let (tx, _rx) = mpsc::channel(1);
+        let (tx, _rx) = watch::channel(None);
         let mut handler = Connections(tx);
         assert!(handler.on_client_info(ClientInfoFlags::RAIL).is_err());
         assert!(handler.on_client_info(ClientInfoFlags::HIDEF_RAIL_SUPPORTED).is_err());
@@ -293,7 +302,7 @@ mod tests {
     // oracle: spec MS-RDPERP §2.2.1.3.1.2.1 New or Existing Window (ClientAreaWidth and ClientAreaHeight)
     #[test]
     fn client_area_orders_require_extended_window_support() {
-        let (tx, _rx) = mpsc::channel(1);
+        let (tx, _rx) = watch::channel(None);
         let mut handler = Connections(tx);
         let mut caps = remote_app_capabilities();
         caps.window_list.support_level = WindowSupportLevel::Supported;

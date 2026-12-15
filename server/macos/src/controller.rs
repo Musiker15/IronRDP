@@ -26,7 +26,7 @@ use ironrdp_server::{
     WindowingOrdersStatus,
 };
 use ironrdp_svc::ChannelFlags;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::time::Instant;
 use tracing::{debug, info, trace, warn};
 
@@ -71,15 +71,19 @@ pub(crate) enum ControllerEvent {
     },
     Keyboard(KeyboardEvent),
     Mouse(MouseEvent),
-    Disconnected {
-        generation: u64,
-    },
     Launched {
         generation: u64,
         request: ExecutePdu,
         bundle_id: String,
         result: anyhow::Result<i32>,
     },
+}
+
+// Cleanup must reach the controller even when the input queue is full.
+#[derive(Clone, Copy)]
+pub(crate) enum ConnectionEnd {
+    Disconnected(u64),
+    LostRelease(u64),
 }
 
 /// Connection generations: each accepted connection gets the next value.
@@ -194,16 +198,35 @@ impl Controller {
         }
     }
 
-    pub(crate) async fn run(mut self, mut rx: mpsc::Receiver<ControllerEvent>) {
+    pub(crate) async fn run(
+        mut self,
+        mut rx: mpsc::Receiver<ControllerEvent>,
+        ended: watch::Receiver<Option<ConnectionEnd>>,
+    ) {
         let mut poll = tokio::time::interval(POLL_INTERVAL);
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            tokio::select! {
+            let event = tokio::select! {
                 event = rx.recv() => match event {
-                    Some(event) => self.handle(event).await,
+                    Some(event) => Some(event),
                     None => return,
                 },
-                _ = poll.tick() => self.poll().await,
+                _ = poll.tick() => None,
+            };
+            // Retire queued work before dispatch, even if the next client has already connected.
+            let end = *ended.borrow();
+            match end {
+                Some(ConnectionEnd::Disconnected(generation)) => self.adopt(generation + 1),
+                Some(ConnectionEnd::LostRelease(generation)) if self.generation <= generation => {
+                    self.generation = generation;
+                    self.disconnect(ProtocolIndependentCode::RpcInitiatedDisconnect);
+                    self.generation += 1;
+                }
+                _ => {}
+            }
+            match event {
+                Some(event) => self.handle(event).await,
+                None => self.poll().await,
             }
         }
     }
@@ -240,12 +263,6 @@ impl Controller {
             ControllerEvent::Keyboard(event) if self.desktop_hooked => self.on_keyboard(event),
             ControllerEvent::Mouse(event) if self.desktop_hooked => self.on_mouse(event),
             ControllerEvent::Keyboard(_) | ControllerEvent::Mouse(_) => {}
-            ControllerEvent::Disconnected { generation } => {
-                if generation == self.generation {
-                    info!(generation, "Client disconnected; published applications keep running");
-                    self.reset_connection();
-                }
-            }
             ControllerEvent::Launched {
                 generation,
                 request,
@@ -273,12 +290,17 @@ impl Controller {
     }
 
     fn reset_connection(&mut self) {
-        for release in self.pressed_keys.release_events() {
-            self.post(release);
+        let mut flags = objc2_core_graphics::CGEventFlags::from_bits_retain(u64::MAX);
+        for release in mouse_button_release_events(self.pressed_buttons, self.pointer)
+            .into_iter()
+            .chain(self.pressed_keys.release_events())
+        {
+            if let Err(error) = native::post_input(release, &mut self.pressed_buttons, Some(&mut flags)) {
+                warn!(%error, "Could not release held input");
+            }
         }
-        for release in mouse_button_release_events(self.pressed_buttons, self.pointer) {
-            self.post(release);
-        }
+        self.pressed_buttons = 0;
+        self.pressed_keys = PressedKeys::default();
         self.client_status = None;
         self.pending_executes.clear();
         self.gfx = None;
@@ -716,7 +738,7 @@ impl Controller {
     }
 
     fn post(&mut self, input: InputEvent) {
-        if let Err(error) = native::post_input(input, &mut self.pressed_buttons) {
+        if let Err(error) = native::post_input(input, &mut self.pressed_buttons, None) {
             if !self.reported_missing_input {
                 warn!(%error, "Input injection failed");
                 self.reported_missing_input = true;
@@ -1459,6 +1481,30 @@ mod tests {
         }
         controller.gfx = Some(Arc::new(std::sync::Mutex::new(gfx)));
         (controller, client, rx)
+    }
+
+    // oracle: mutant a full controller queue drops the only key release without ending the connection
+    #[tokio::test]
+    async fn lost_key_release_ends_the_backlogged_connection() {
+        use ironrdp_server::RdpServerInputHandler as _;
+
+        let (mut controller, _client, mut output) = connected_controller();
+        controller.desktop_synchronized();
+        let (tx, rx) = mpsc::channel(1);
+        let (end, ended) = watch::channel(None);
+        let mut input = crate::server::Input(tx, end);
+        input.mouse(MouseEvent::Move { x: 10, y: 20 });
+        input.keyboard(KeyboardEvent::Released {
+            code: 0x2A,
+            extended: false,
+            extended1: false,
+        });
+        tokio::select! {
+            _ = controller.run(rx, ended) => panic!("controller stopped"),
+            event = tokio::time::timeout(Duration::from_secs(1), output.recv()) => {
+                assert!(matches!(event, Ok(Some(ServerEvent::Disconnect(_)))));
+            }
+        }
     }
 
     // oracle: spec MS-RDPERP §3.3.5.2.7.1 Processing the Get Application ID PDU
