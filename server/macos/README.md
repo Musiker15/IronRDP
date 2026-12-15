@@ -60,6 +60,8 @@ On disconnect, the server releases held physical keys, Unicode input, and mouse 
 If the input queue cannot accept a release, the server disconnects the client to trigger that cleanup.
 These checks do not isolate the shared desktop: focus and stacking can change between a check and the Quartz event.
 Scancode input maps physical key positions rather than translating through the active keyboard layout.
+The macOS menu bar is not mirrored.
+In the test VM, Control-F2 focused the menu bar, Right twice selected TextEdit's File menu, and Down opened it as a RemoteApp window.
 RDP Unicode input is supported, but input methods and keyboard-layout compatibility have not been validated.
 RAIL window actions require a unique Accessibility match in both directions.
 When visible documents share the same bounds, the server uses their titles to identify a sheet's owner only if all titles are available and exactly one matches.
