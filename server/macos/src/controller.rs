@@ -442,17 +442,16 @@ impl Controller {
             };
             let original = pattern.native_window().bounds;
             match action {
-                WindowAction::Raise => {}
+                WindowAction::Raise | WindowAction::Restore => pattern.activate(),
                 WindowAction::Move(bounds) => pattern.set_bounds(bounds),
-                WindowAction::Minimize => pattern.set_minimized(true),
-                WindowAction::Restore => pattern.set_minimized(false),
+                WindowAction::Minimize => pattern.minimize(),
                 WindowAction::Close => {
                     self.test_pattern = None;
                     self.poll().await;
                     return;
                 }
                 WindowAction::Maximize => {
-                    pattern.set_minimized(false);
+                    pattern.activate();
                     pattern.set_bounds(Bounds {
                         x: 0,
                         y: 0,
@@ -464,7 +463,14 @@ impl Controller {
             original
         } else {
             match native::window_action(window, action).await {
-                Ok(bounds) => bounds,
+                Ok(bounds) => {
+                    if action == WindowAction::Raise
+                        && let Some(pattern) = &mut self.test_pattern
+                    {
+                        pattern.set_focused(false);
+                    }
+                    bounds
+                }
                 Err(error) => {
                     warn!(window_id, ?action, %error, "Window control failed");
                     return;
@@ -497,7 +503,7 @@ impl Controller {
         match publication {
             Publication::TestPattern => {
                 if let Some(pattern) = &mut self.test_pattern {
-                    pattern.set_minimized(false);
+                    pattern.activate();
                     info!(alias, "Reusing the open test pattern window");
                 } else {
                     self.test_pattern = Some(TestPattern::new());
@@ -544,6 +550,9 @@ impl Controller {
                 }
                 self.apps.insert(pid, PublishedApp { bundle_id, icons });
                 if generation == self.generation {
+                    if let Some(pattern) = &mut self.test_pattern {
+                        pattern.set_focused(false);
+                    }
                     self.send_execute_result(&request, ExecuteResult::Ok, 0);
                 }
             }
@@ -708,22 +717,24 @@ impl Controller {
             }
             return;
         }
-        if let Some(pattern) = self.test_pattern.as_mut() {
-            let hit = pattern.contains(i32::from(x), i32::from(y));
-            if hit || matches!(input, InputEvent::Button { pressed: true, .. }) {
-                pattern.set_focused(hit);
-            }
-            if hit {
+        let target = self
+            .window_at(i32::from(x), i32::from(y))
+            .map(|w| (w.native.id, w.native.pid));
+        if let Some((test_pattern::WINDOW_ID, _)) = target
+            && !(self.pressed_buttons != 0 && matches!(input, InputEvent::Move { .. }))
+        {
+            if let Some(pattern) = &mut self.test_pattern
+                && !pattern.minimized()
+            {
                 pattern.on_pointer(input);
-                return;
             }
+            return;
         }
         if matches!(input, InputEvent::Button { .. } | InputEvent::Scroll { .. }) {
-            let Some(window) = self.window_at(i32::from(x), i32::from(y)) else {
+            let Some((_, pid)) = target else {
                 debug!(x, y, "Ignoring pointer input outside published windows");
                 return;
             };
-            let pid = window.native.pid;
             if let Err(error) = native::check_pointer_target(pid, x, y) {
                 warn!(pid, x, y, %error, "Ignoring pointer input with an unconfirmed target");
                 return;
@@ -734,6 +745,11 @@ impl Controller {
             {
                 warn!(pid, %error, "Could not confirm the clicked application after activation");
                 return;
+            }
+            if matches!(input, InputEvent::Button { .. })
+                && let Some(pattern) = &mut self.test_pattern
+            {
+                pattern.set_focused(false);
             }
         }
         self.post(input);
@@ -850,8 +866,15 @@ impl Controller {
                 window.owner.get_or_insert(owner);
             }
         }
-        if let Some(pattern) = &self.test_pattern {
-            current.insert(0, pattern.native_window());
+        if let Some(pattern) = &mut self.test_pattern {
+            if !pattern.minimized() && current.iter().all(|window| window.minimized) {
+                pattern.set_focused(true);
+            }
+            if pattern.is_focused() {
+                current.insert(0, pattern.native_window());
+            } else {
+                current.push(pattern.native_window());
+            }
         }
 
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1377,6 +1400,52 @@ mod tests {
         assert!(before.bgrx != after_pair.bgrx);
         controller.on_keyboard(KeyboardEvent::UnicodePressed(0xDDEA));
         assert!(controller.test_pattern.as_ref().unwrap().render().bgrx == after_pair.bgrx);
+    }
+
+    // oracle: spec MS-RDPERP §3.3.5.2.5.1 Processing Activate PDU
+    #[tokio::test]
+    async fn activating_the_test_pattern_routes_keys_without_a_click() {
+        let mut controller = controller();
+        let mut pattern = TestPattern::new();
+        pattern.set_focused(false);
+        let before = pattern.render();
+        let native = pattern.native_window();
+        controller.test_pattern = Some(pattern);
+        controller.window_orders(&[window(42, 0), native]);
+        controller.desktop_synchronized();
+        let window_id = controller.windows[&test_pattern::WINDOW_ID].rail_id;
+        controller
+            .on_rail(RailPdu::Activate(ironrdp_rail::ActivatePdu {
+                window_id,
+                enabled: true,
+            }))
+            .await;
+        controller.on_keyboard(KeyboardEvent::UnicodePressed(65));
+        assert!(controller.test_pattern.unwrap().render().bgrx != before.bgrx);
+    }
+
+    // oracle: mutant hovering over the test pattern diverts keyboard input from the active document
+    #[test]
+    fn only_a_click_focuses_the_test_pattern_under_the_pointer() {
+        let mut controller = controller();
+        let mut pattern = TestPattern::new();
+        pattern.set_focused(false);
+        let native = pattern.native_window();
+        let before = pattern.render();
+        controller.test_pattern = Some(pattern);
+        controller.window_orders(&[window(42, 0), native]);
+        controller.on_mouse(MouseEvent::Move { x: 150, y: 150 });
+        controller.on_keyboard(KeyboardEvent::UnicodePressed(65));
+        assert!(controller.test_pattern.as_ref().unwrap().render().bgrx == before.bgrx);
+        controller.on_mouse(MouseEvent::Button {
+            x: 150,
+            y: 150,
+            button: MouseButton::Left,
+            pressed: true,
+        });
+        let clicked = controller.test_pattern.as_ref().unwrap().render();
+        controller.on_keyboard(KeyboardEvent::UnicodePressed(65));
+        assert!(controller.test_pattern.unwrap().render().bgrx != clicked.bgrx);
     }
 
     // oracle: spec MS-RDPERP §2.2.2.6.3 Client System Command PDU and §2.2.1.3.1.2.1 New or Existing Window

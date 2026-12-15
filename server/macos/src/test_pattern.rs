@@ -60,11 +60,14 @@ impl TestPattern {
         self.bounds = bounds;
     }
 
-    pub(crate) fn set_minimized(&mut self, minimized: bool) {
-        self.minimized = minimized;
-        if minimized {
-            self.focused = false;
-        }
+    pub(crate) fn activate(&mut self) {
+        self.minimized = false;
+        self.focused = true;
+    }
+
+    pub(crate) fn minimize(&mut self) {
+        self.minimized = true;
+        self.focused = false;
     }
 
     pub(crate) fn minimized(&self) -> bool {
@@ -77,17 +80,6 @@ impl TestPattern {
 
     pub(crate) fn set_focused(&mut self, focused: bool) {
         self.focused = focused;
-    }
-
-    pub(crate) fn contains(&self, x: i32, y: i32) -> bool {
-        if self.minimized {
-            return false;
-        }
-        let b = self.bounds;
-        x >= b.x
-            && y >= b.y
-            && i64::from(x) < i64::from(b.x) + i64::from(b.width)
-            && i64::from(y) < i64::from(b.y) + i64::from(b.height)
     }
 
     pub(crate) fn on_key(&mut self, input: InputEvent) {
@@ -104,6 +96,7 @@ impl TestPattern {
             x, y, pressed: true, ..
         } = input
         {
+            self.focused = true;
             self.clicks = self.clicks.wrapping_add(1);
             let local_x = (x - f64::from(self.bounds.x)).max(0.0);
             let local_y = (y - f64::from(self.bounds.y)).max(0.0);
@@ -157,14 +150,14 @@ impl TestPattern {
 mod tests {
     use super::TestPattern;
 
-    // oracle: scaffold
+    // oracle: mutant a minimized test pattern retains keyboard focus
     #[test]
     fn minimized_test_pattern_does_not_receive_input() {
         let mut pattern = TestPattern::new();
 
-        pattern.set_minimized(true);
+        pattern.minimize();
 
         assert!(!pattern.is_focused());
-        assert!(!pattern.contains(120, 120));
+        assert!(pattern.native_window().minimized);
     }
 }
