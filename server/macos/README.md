@@ -4,7 +4,7 @@ Experimental RDP server that publishes individual macOS applications as RemoteAp
 
 It requires macOS 14.2 or later, runs as the logged-in console user, and serves one client at a time.
 Each published window reaches the client as a RAIL window ([MS-RDPERP]) presented from its own graphics pipeline surface ([MS-RDPEGFX]); the server never sends a desktop image.
-Clients that do not negotiate both RemoteApp and the graphics pipeline are refused.
+Clients must negotiate Enhanced RemoteApp (HIDEF), extended Window List support, and the graphics pipeline.
 It uses public macOS APIs only: ScreenCaptureKit for window pixels, Accessibility for window control, and Quartz events for input.
 
 ## Publishing applications
@@ -27,12 +27,14 @@ Without `--credentials-file`, set `IRONRDP_MACOS_USERNAME` and `IRONRDP_MACOS_PA
 Launch arguments, a working directory, and Execute flags are refused.
 
 Applications outlive the connection.
-A client that reconnects finds them as it left them, and launching a running application activates it instead of starting another copy.
+Reconnecting to the same server process restores published windows without another launch.
+After a server restart, launch the alias again to attach to a running application.
+Use the window IDs in the current RAIL snapshot, not macOS window numbers.
 When the last published window closes, the server disconnects the client after 20 seconds; it never logs the user out.
 
 ## Permissions
 
-Capturing real application windows needs Screen Recording, window control needs Accessibility, and input injection needs event-posting permission.
+Capturing real application windows needs Screen Recording, window control and pointer hit-testing need Accessibility, and input injection needs event-posting permission.
 Grant these permissions to the server app bundle under System Settings > Privacy & Security.
 `--check-permissions` prints the current state as JSON.
 Without Screen Recording, launching a real application fails with `E_ACCESSDENIED` rather than presenting an empty window.
@@ -40,6 +42,10 @@ Without Screen Recording, launching a real application fails with `E_ACCESSDENIE
 ## Current limits
 
 The server uses the main display and interprets mouse coordinates in display points; Retina scaling and multiple monitors are not supported.
+An obscured window can still appear in full on the client.
+The server drops clicks and scrolling when Accessibility cannot confirm the published process at the pointer.
+Move the window clear of the obstruction before retrying.
+These checks do not isolate the shared desktop: focus and stacking can change between a check and the Quartz event.
 Scancode input maps physical key positions rather than translating through the active keyboard layout.
 RDP Unicode input is supported, but input methods and keyboard-layout compatibility have not been validated.
 RAIL window actions require a unique Accessibility match.

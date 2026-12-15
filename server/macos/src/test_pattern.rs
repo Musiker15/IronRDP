@@ -48,6 +48,7 @@ impl TestPattern {
         NativeWindow {
             id: WINDOW_ID,
             pid: 0,
+            owner: None,
             layer: 0,
             bounds: self.bounds,
             minimized: self.minimized,

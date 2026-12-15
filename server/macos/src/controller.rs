@@ -20,6 +20,7 @@ use ironrdp_pdu::window::{
 use ironrdp_rail::{ExecutePdu, ExecuteResult, ExecuteResultPdu, RailPdu, SystemCommand};
 use ironrdp_server::{
     EgfxServerMessage, GfxServerHandle, KeyboardEvent, MouseButton, MouseEvent, ServerEvent, WindowingOrders,
+    WindowingOrdersStatus,
 };
 use ironrdp_svc::ChannelFlags;
 use tokio::sync::{Semaphore, mpsc};
@@ -40,6 +41,8 @@ const CAPTURE_EVERY: u32 = 2;
 const MAX_REGION_BYTES: usize = 60 * 1024;
 /// Most windows tracked at once; further windows are ignored until others close.
 const MAX_WINDOWS: usize = 64;
+/// Bound pending launches by the number of Execute Results we can send together.
+const MAX_RAIL_WRITES: usize = 4;
 /// `WS_VISIBLE | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX`.
 const STYLE_DOCUMENT: u32 = 0x10CF_0000;
 /// `WS_VISIBLE | WS_POPUP`.
@@ -83,6 +86,8 @@ pub(crate) fn current_generation() -> u64 {
 }
 
 struct RemoteWindow {
+    rail_id: u32,
+    owner: Option<u32>,
     native: NativeWindow,
     surface: Option<(u16, u32, u32)>,
     /// Pixels last sent, for damage detection.
@@ -122,15 +127,16 @@ pub(crate) struct Controller {
     events: Option<mpsc::UnboundedSender<ServerEvent>>,
     generation: u64,
     rail_ready: bool,
+    pending_executes: Vec<ExecutePdu>,
     gfx: Option<GfxServerHandle>,
     permits: Arc<Semaphore>,
     /// Published applications started by clients, kept across connections.
     apps: HashMap<String, i32>,
     test_pattern: Option<TestPattern>,
+    next_rail_id: u32,
+    /// Indexed by CoreGraphics number, not by the ID sent to the client.
     windows: BTreeMap<u32, RemoteWindow>,
     z_order: Vec<u32>,
-    /// Document windows of published applications that have been on screen, across connections.
-    shown_windows: BTreeSet<u32>,
     /// Active window last reported to the client.
     active_window: u32,
     desktop_hooked: bool,
@@ -153,14 +159,15 @@ impl Controller {
             events: None,
             generation: 0,
             rail_ready: false,
+            pending_executes: Vec::new(),
             gfx: None,
-            permits: Arc::new(Semaphore::new(4)),
+            permits: Arc::new(Semaphore::new(MAX_RAIL_WRITES)),
             apps: HashMap::new(),
             test_pattern: None,
+            next_rail_id: 1,
             windows: BTreeMap::new(),
             z_order: Vec::new(),
             active_window: MonitoredDesktop::NO_ACTIVE_WINDOW,
-            shown_windows: BTreeSet::new(),
             desktop_hooked: false,
             had_window: false,
             grace_deadline: None,
@@ -212,8 +219,9 @@ impl Controller {
                     }
                 }
             }
-            ControllerEvent::Keyboard(event) => self.on_keyboard(event),
-            ControllerEvent::Mouse(event) => self.on_mouse(event),
+            ControllerEvent::Keyboard(event) if self.desktop_hooked => self.on_keyboard(event),
+            ControllerEvent::Mouse(event) if self.desktop_hooked => self.on_mouse(event),
+            ControllerEvent::Keyboard(_) | ControllerEvent::Mouse(_) => {}
             ControllerEvent::Disconnected { generation } => {
                 if generation == self.generation {
                     info!(generation, "Client disconnected; published applications keep running");
@@ -245,10 +253,16 @@ impl Controller {
             self.post(release);
         }
         self.rail_ready = false;
+        self.pending_executes.clear();
         self.gfx = None;
         self.desktop_hooked = false;
         self.grace_deadline = None;
-        self.windows.clear();
+        for window in self.windows.values_mut() {
+            window.announced = false;
+            window.surface = None;
+            window.sent = Vec::new();
+            window.valid.clear();
+        }
         self.z_order.clear();
         self.active_window = MonitoredDesktop::NO_ACTIVE_WINDOW;
         self.high_surrogate = None;
@@ -257,12 +271,20 @@ impl Controller {
 
     async fn on_rail(&mut self, pdu: RailPdu) {
         match pdu {
-            RailPdu::Handshake(handshake) => {
-                debug!(build = handshake.build_number, "RAIL client handshake");
+            RailPdu::ClientStatus(status) => {
+                debug!(flags = status.flags, "RAIL client status");
                 self.rail_ready = true;
             }
-            RailPdu::ClientStatus(status) => debug!(flags = status.flags, "RAIL client status"),
             RailPdu::ClientSystemParameters(_) => {}
+            // Execute can arrive immediately after the handshake, before graphics negotiation finishes.
+            RailPdu::Execute(request) if !self.desktop_hooked => {
+                if self.pending_executes.len() < MAX_RAIL_WRITES {
+                    self.pending_executes.push(request);
+                } else {
+                    self.send_execute_result(&request, ExecuteResult::HookNotLoaded, 0);
+                }
+            }
+            _ if !self.desktop_hooked => warn!("Ignoring window control before desktop synchronization"),
             RailPdu::Execute(request) => self.on_execute(request),
             RailPdu::Activate(activate) => {
                 if activate.enabled {
@@ -315,18 +337,30 @@ impl Controller {
         }
     }
 
+    fn rail_window(&self, window_id: u32) -> Option<&RemoteWindow> {
+        self.windows
+            .values()
+            .find(|window| window.announced && window.rail_id == window_id)
+    }
+
     async fn apply_window_action(&mut self, window_id: u32, action: WindowAction) {
-        if let Some(pattern) = self
-            .test_pattern
-            .as_mut()
-            .filter(|_| window_id == test_pattern::WINDOW_ID)
-        {
+        let Some(window) = self.rail_window(window_id).map(|window| window.native.clone()) else {
+            warn!(window_id, ?action, "RAIL request names an unknown window");
+            return;
+        };
+        if window.id == test_pattern::WINDOW_ID {
+            let Some(pattern) = self.test_pattern.as_mut() else {
+                return;
+            };
             match action {
                 WindowAction::Raise => {}
                 WindowAction::Move(bounds) => pattern.set_bounds(bounds),
                 WindowAction::Minimize => pattern.set_minimized(true),
                 WindowAction::Restore => pattern.set_minimized(false),
-                WindowAction::Close => self.test_pattern = None,
+                WindowAction::Close => {
+                    self.test_pattern = None;
+                    self.poll().await;
+                }
                 WindowAction::Zoom => pattern.set_bounds(Bounds {
                     x: 0,
                     y: 0,
@@ -336,10 +370,6 @@ impl Controller {
             }
             return;
         }
-        let Some(window) = self.windows.get(&window_id).map(|window| window.native.clone()) else {
-            warn!(window_id, ?action, "RAIL request names an unknown window");
-            return;
-        };
         if let Err(error) = native::window_action(&window, action).await {
             warn!(window_id, ?action, %error, "Window control failed");
         }
@@ -495,11 +525,25 @@ impl Controller {
             }
             KeyboardEvent::Synchronize(_) => return,
         };
+        if let InputEvent::Key {
+            keycode,
+            pressed: false,
+        } = input
+        {
+            if self.pressed_keys.0.contains(&keycode) {
+                self.post(input);
+            }
+            return;
+        }
         if let Some(pattern) = self.test_pattern.as_mut() {
             if pattern.is_focused() {
                 pattern.on_key(input);
                 return;
             }
+        }
+        if !self.apps.values().any(|pid| native::is_active(*pid)) {
+            debug!("Ignoring keyboard input without a focused published application");
+            return;
         }
         self.post(input);
     }
@@ -529,16 +573,28 @@ impl Controller {
                 }
             }
             MouseEvent::VerticalScroll { value } => InputEvent::Scroll {
+                pointer: self.pointer,
                 vertical: i32::from(value),
                 horizontal: 0,
             },
             MouseEvent::HorizontalScroll { value } => InputEvent::Scroll {
+                pointer: self.pointer,
                 vertical: 0,
                 horizontal: i32::from(value),
             },
             _ => return,
         };
         let (x, y) = self.pointer;
+        if let InputEvent::Button {
+            button, pressed: false, ..
+        } = input
+        {
+            // Release a posted press even if the pointer crossed a window boundary.
+            if self.pressed_buttons & button.bit() != 0 {
+                self.post(input);
+            }
+            return;
+        }
         if let Some(pattern) = self.test_pattern.as_mut() {
             let hit = pattern.contains(i32::from(x), i32::from(y));
             if hit || matches!(input, InputEvent::Button { pressed: true, .. }) {
@@ -549,14 +605,22 @@ impl Controller {
                 return;
             }
         }
-        if let InputEvent::Button { pressed: true, .. } = input {
-            if let Some(pid) = self
-                .window_at(i32::from(x), i32::from(y))
-                .map(|window| window.native.pid)
+        if matches!(input, InputEvent::Button { .. } | InputEvent::Scroll { .. }) {
+            let Some(window) = self.window_at(i32::from(x), i32::from(y)) else {
+                debug!(x, y, "Ignoring pointer input outside published windows");
+                return;
+            };
+            let pid = window.native.pid;
+            if let Err(error) = native::check_pointer_target(pid, x, y) {
+                warn!(pid, x, y, %error, "Ignoring pointer input with an unconfirmed target");
+                return;
+            }
+            if matches!(input, InputEvent::Button { .. })
+                && !native::is_active(pid)
+                && let Err(error) = native::activate(pid).and_then(|()| native::check_pointer_target(pid, x, y))
             {
-                if let Err(error) = native::activate(pid) {
-                    warn!(pid, %error, "Failed to activate the clicked application");
-                }
+                warn!(pid, %error, "Could not confirm the clicked application after activation");
+                return;
             }
         }
         self.post(input);
@@ -565,7 +629,8 @@ impl Controller {
     fn window_at(&self, x: i32, y: i32) -> Option<&RemoteWindow> {
         self.z_order
             .iter()
-            .filter_map(|id| self.windows.get(id))
+            .filter_map(|id| self.rail_window(*id))
+            .filter(|window| !window.native.minimized)
             .find(|window| {
                 let b = window.native.bounds;
                 x >= b.x
@@ -594,31 +659,66 @@ impl Controller {
             }
             running
         });
-        if !self.rail_ready || self.events.is_none() {
+        if !self.rail_ready || self.events.is_none() || !self.graphics_ready() {
             return;
         }
 
         let pids: Vec<i32> = self.apps.values().copied().collect();
         // Only a window once shown counts while off screen, as minimized; apps own many hidden windows.
-        let listed = native::list_windows(&pids);
-        self.shown_windows
-            .retain(|id| listed.iter().any(|window| window.id == *id));
-        self.shown_windows.extend(
-            listed
-                .iter()
-                .filter(|window| !window.minimized && window.layer == 0)
-                .map(|window| window.id),
-        );
-        let mut current: Vec<NativeWindow> = listed
-            .into_iter()
-            .filter(|window| !window.minimized || self.shown_windows.contains(&window.id))
-            .collect();
+        let mut current = native::list_windows(&pids);
+        current.retain(|window| {
+            !window.minimized
+                || self
+                    .windows
+                    .get(&window.id)
+                    .is_some_and(|old| old.native.pid == window.pid && !old.native.is_popup())
+        });
+        if !current.is_empty() && Permissions::query().accessibility {
+            for pid in pids {
+                if let Err(error) = native::reconcile_windows(pid, &mut current) {
+                    trace!(pid, %error, "Accessibility window reconciliation unavailable");
+                }
+            }
+        }
         current.truncate(MAX_WINDOWS);
+        // AXFocusedWindow stops reporting a sheet's parent when another document takes focus.
+        for previous in self.windows.values() {
+            let native = &previous.native;
+            if let Some(owner) = native.owner
+                && current.iter().any(|other| other.id == owner && other.pid == native.pid)
+                && let Some(window) = current.iter_mut().find(|w| w.id == native.id && w.pid == native.pid)
+            {
+                window.owner.get_or_insert(owner);
+            }
+        }
         if let Some(pattern) = &self.test_pattern {
             current.insert(0, pattern.native_window());
         }
 
-        self.update_window_orders(&current);
+        let orders = self.window_orders(&current);
+        if !orders.is_empty() {
+            let Some(events) = &self.events else { return };
+            let (request, completion) = WindowingOrders::new(orders);
+            if events.send(ServerEvent::WindowingOrders(request)).is_err() {
+                warn!("Server event loop is gone");
+                self.reset_connection();
+                return;
+            }
+            let result = tokio::time::timeout(Duration::from_secs(5), completion).await;
+            if !matches!(result, Ok(Ok(Ok(WindowingOrdersStatus::Written)))) {
+                warn!(?result, "Window synchronization failed");
+                if current_generation() == self.generation {
+                    let _ = events.send(ServerEvent::Disconnect(ErrorInfo::ProtocolIndependentCode(
+                        ProtocolIndependentCode::RpcInitiatedDisconnect,
+                    )));
+                }
+                self.reset_connection();
+                return;
+            }
+            if !self.desktop_hooked {
+                self.desktop_synchronized();
+            }
+        }
         self.update_grace(!current.is_empty() || self.test_pattern.is_some());
 
         self.poll_count = self.poll_count.wrapping_add(1);
@@ -627,62 +727,111 @@ impl Controller {
         }
     }
 
-    fn update_window_orders(&mut self, current: &[NativeWindow]) {
+    fn desktop_synchronized(&mut self) {
+        self.desktop_hooked = true;
+        for request in core::mem::take(&mut self.pending_executes) {
+            self.on_execute(request);
+        }
+    }
+
+    fn window_orders(&mut self, current: &[NativeWindow]) -> Vec<WindowingOrder> {
         let mut orders = Vec::new();
         if !self.desktop_hooked {
             orders.push(WindowingOrder::Desktop(DesktopOrder::ActivelyMonitored(
                 MonitoredDesktop {
                     hooked: true,
+                    arc_began: true,
                     ..MonitoredDesktop::default()
                 },
             )));
-            self.desktop_hooked = true;
         }
 
-        let ids = topmost_first_window_ids(current);
-        let removed: Vec<u32> = self.windows.keys().copied().filter(|id| !ids.contains(id)).collect();
+        let removed: Vec<_> = self
+            .windows
+            .iter()
+            .filter_map(|(&id, window)| {
+                (!current
+                    .iter()
+                    .any(|native| native.id == id && native.pid == window.native.pid))
+                .then_some(id)
+            })
+            .collect();
         for id in removed {
             if let Some(window) = self.windows.remove(&id) {
+                if !window.announced {
+                    continue;
+                }
                 if let Some((surface, _, _)) = window.surface {
                     self.with_gfx(|gfx| {
                         gfx.delete_surface(surface);
                     });
                 }
                 orders.push(WindowingOrder::Window(WindowOrder {
-                    window_id: id,
+                    window_id: window.rail_id,
                     is_new: false,
                     body: WindowOrderBody::Deleted,
                 }));
             }
         }
 
-        let main_window = current.iter().find(|window| window.layer == 0).map(|window| window.id);
         for native in current {
-            let entry = self.windows.entry(native.id).or_insert_with(|| RemoteWindow {
-                native: native.clone(),
-                surface: None,
-                sent: Vec::new(),
-                valid: Vec::new(),
-                announced: false,
-            });
-            if entry.announced && entry.native == *native {
+            if self.windows.contains_key(&native.id) {
+                continue;
+            }
+            if self.next_rail_id == MonitoredDesktop::NO_ACTIVE_WINDOW {
+                warn!("RAIL window ID space exhausted");
+                continue;
+            }
+            self.windows.insert(
+                native.id,
+                RemoteWindow {
+                    rail_id: self.next_rail_id,
+                    owner: None,
+                    native: native.clone(),
+                    surface: None,
+                    sent: Vec::new(),
+                    valid: Vec::new(),
+                    announced: false,
+                },
+            );
+            self.next_rail_id += 1;
+        }
+        // A sheet can own another sheet, as when Go to Folder opens over Save.
+        let mut by_owner: Vec<_> = current.iter().collect();
+        by_owner.sort_by_cached_key(|window| {
+            core::iter::successors(window.owner, |id| current.iter().find(|w| w.id == *id)?.owner)
+                .take(current.len())
+                .count()
+        });
+        for native in by_owner {
+            let owner = native
+                .owner
+                .and_then(|id| self.windows.get(&id))
+                .filter(|window| window.native.pid == native.pid)
+                .map(|window| window.rail_id);
+            let Some(entry) = self.windows.get_mut(&native.id) else {
+                continue;
+            };
+            if entry.announced && entry.native == *native && entry.owner == owner {
                 continue;
             }
             let is_new = !entry.announced;
             entry.native = native.clone();
+            entry.owner = owner;
             entry.announced = true;
-            let owner = (native.layer != 0)
-                .then_some(main_window)
-                .flatten()
-                .filter(|id| *id != native.id);
-            orders.push(window_state_order(native, is_new, owner));
+            orders.push(window_state_order(entry, is_new));
         }
 
+        let ids: Vec<_> = topmost_first_window_ids(current)
+            .into_iter()
+            .filter_map(|id| self.windows.get(&id).map(|window| window.rail_id))
+            .collect();
         let active = current
             .iter()
             .find(|window| !window.minimized)
-            .map_or(MonitoredDesktop::NO_ACTIVE_WINDOW, |window| window.id);
-        if ids != self.z_order || active != self.active_window {
+            .and_then(|native| self.windows.get(&native.id))
+            .map_or(MonitoredDesktop::NO_ACTIVE_WINDOW, |window| window.rail_id);
+        if !self.desktop_hooked || ids != self.z_order || active != self.active_window {
             self.z_order = ids;
             self.active_window = active;
             orders.push(WindowingOrder::Desktop(DesktopOrder::ActivelyMonitored(
@@ -694,21 +843,15 @@ impl Controller {
             )));
         }
 
-        if orders.is_empty() {
-            return;
+        if !self.desktop_hooked {
+            orders.push(WindowingOrder::Desktop(DesktopOrder::ActivelyMonitored(
+                MonitoredDesktop {
+                    arc_completed: true,
+                    ..MonitoredDesktop::default()
+                },
+            )));
         }
-        let Some(events) = &self.events else { return };
-        let (request, completion) = WindowingOrders::new(orders);
-        if events.send(ServerEvent::WindowingOrders(request)).is_err() {
-            warn!("Server event loop is gone");
-        }
-        tokio::spawn(async move {
-            match completion.await {
-                Ok(Ok(status)) => debug!(?status, "Window orders written"),
-                Ok(Err(error)) => warn!(%error, "Window orders failed"),
-                Err(_) => debug!("Window orders were discarded"),
-            }
-        });
+        orders
     }
 
     fn update_grace(&mut self, any_window: bool) {
@@ -744,14 +887,13 @@ impl Controller {
         }
     }
 
-    async fn update_pixels(&mut self) {
-        if self
-            .gfx
+    fn graphics_ready(&self) -> bool {
+        self.gfx
             .as_ref()
-            .is_none_or(|gfx| !gfx.lock().expect("graphics pipeline lock poisoned").is_ready())
-        {
-            return;
-        }
+            .is_some_and(|gfx| gfx.lock().expect("graphics pipeline lock poisoned").is_ready())
+    }
+
+    async fn update_pixels(&mut self) {
         let mut captures = Vec::new();
         if let Some(pattern) = &self.test_pattern {
             if !pattern.minimized() && self.windows.contains_key(&test_pattern::WINDOW_ID) {
@@ -782,14 +924,21 @@ impl Controller {
     }
 
     fn present(&mut self, capture: Capture) {
-        let Some(window) = self.windows.get_mut(&capture.id) else {
-            return;
-        };
         let (Ok(width), Ok(height)) = (u16::try_from(capture.width), u16::try_from(capture.height)) else {
             return;
         };
         let Some(gfx) = self.gfx.clone() else { return };
         let mut gfx = gfx.lock().expect("graphics pipeline lock poisoned");
+        // CapsAdvertise clears every surface and restarts numbering (MS-RDPEGFX 3.2.5.18).
+        // Invalidate all mappings under the pipeline lock before any surface number can be reused.
+        if gfx.surface_ids().next().is_none() {
+            for window in self.windows.values_mut() {
+                window.surface = None;
+            }
+        }
+        let Some(window) = self.windows.get_mut(&capture.id) else {
+            return;
+        };
 
         let surface = match window.surface {
             Some((surface, w, h)) if (w, h) == (capture.width, capture.height) => surface,
@@ -800,7 +949,7 @@ impl Controller {
                 let Some(surface) = gfx.create_surface_with_format(width, height, PixelFormat::XRgb) else {
                     return;
                 };
-                gfx.map_surface_to_window(surface, u64::from(capture.id), capture.width, capture.height);
+                gfx.map_surface_to_window(surface, u64::from(window.rail_id), capture.width, capture.height);
                 window.surface = Some((surface, capture.width, capture.height));
                 window.valid.clear();
                 surface
@@ -874,7 +1023,8 @@ fn flush_gfx(
     }
 }
 
-fn window_state_order(native: &NativeWindow, is_new: bool, owner: Option<u32>) -> WindowingOrder {
+fn window_state_order(window: &RemoteWindow, is_new: bool) -> WindowingOrder {
+    let native = &window.native;
     let bounds = native.bounds;
     let offset = WindowPoint {
         x: bounds.x,
@@ -890,12 +1040,12 @@ fn window_state_order(native: &NativeWindow, is_new: bool, owner: Option<u32>) -
         right: u16::try_from(bounds.width).unwrap_or(u16::MAX),
         bottom: u16::try_from(bounds.height).unwrap_or(u16::MAX),
     };
-    let popup = native.layer != 0;
+    let popup = native.is_popup();
     WindowingOrder::Window(WindowOrder {
-        window_id: native.id,
+        window_id: window.rail_id,
         is_new,
         body: WindowOrderBody::State(Box::new(WindowState {
-            owner_window_id: Some(owner.unwrap_or(0)),
+            owner_window_id: Some(window.owner.unwrap_or(0)),
             style: Some(WindowStyle {
                 style: if popup { STYLE_POPUP } else { STYLE_DOCUMENT },
                 extended_style: if popup { EX_STYLE_POPUP } else { 0 },
@@ -942,7 +1092,226 @@ fn mouse_button_release_events(pressed_buttons: u8, pointer: (u16, u16)) -> Vec<
 
 #[cfg(test)]
 mod tests {
+    use ironrdp_core::{decode, encode_vec};
+    use ironrdp_dvc::DvcProcessor as _;
+    use ironrdp_dvc::pdu::{DrdynvcDataPdu, DrdynvcServerPdu};
+    use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
+    use ironrdp_egfx::pdu::{CapabilitiesV107Flags, CapabilitySet};
+    use ironrdp_egfx::server::GraphicsPipelineServer;
+
     use super::*;
+
+    fn controller() -> Controller {
+        let config = Config {
+            bind: ([127, 0, 0, 1], 0).into(),
+            cert: Default::default(),
+            key: Default::default(),
+            username: String::new(),
+            password: String::new(),
+            publications: BTreeMap::new(),
+        };
+        Controller::new(Arc::new(config), mpsc::channel(1).0)
+    }
+
+    // oracle: spec MS-RDPERP §3.3.5.1.8 Constructing Desktop Information Orders
+    #[test]
+    fn empty_desktop_still_completes_synchronization() {
+        let orders = controller().window_orders(&[]);
+        assert!(matches!(
+            orders.first(),
+            Some(WindowingOrder::Desktop(DesktopOrder::ActivelyMonitored(
+                MonitoredDesktop {
+                    hooked: true,
+                    arc_began: true,
+                    ..
+                }
+            )))
+        ));
+        assert_eq!(
+            orders.last(),
+            Some(&WindowingOrder::Desktop(DesktopOrder::ActivelyMonitored(
+                MonitoredDesktop {
+                    arc_completed: true,
+                    ..MonitoredDesktop::default()
+                }
+            )))
+        );
+    }
+
+    // oracle: spec MS-RDPERP §2.2.1.3.1.1 Common Header (WindowId)
+    #[test]
+    fn reused_native_number_does_not_revive_a_deleted_rail_window() {
+        let mut controller = controller();
+        let first = controller.window_orders(&[window(42, 0)]);
+        let old_id = created_id(&first);
+        controller.desktop_hooked = true;
+        let deletion = controller.window_orders(&[]);
+        assert!(deletion.iter().any(|order| matches!(order,
+            WindowingOrder::Window(WindowOrder { window_id, body: WindowOrderBody::Deleted, .. }) if *window_id == old_id
+        )));
+        let replacement = controller.window_orders(&[window(42, 0)]);
+        assert_ne!(created_id(&replacement), old_id);
+        assert!(controller.rail_window(old_id).is_none());
+
+        fn created_id(orders: &[WindowingOrder]) -> u32 {
+            orders
+                .iter()
+                .find_map(|order| match order {
+                    WindowingOrder::Window(window) if window.is_new => Some(window.window_id),
+                    _ => None,
+                })
+                .expect("missing new window")
+        }
+    }
+
+    // oracle: spec MS-RDPERP §2.2.1.3.1.2.1 New or Existing Window (OwnerWindowId)
+    // oracle: mutant a reconnect announces Go to Folder before the Save sheet it belongs to
+    #[test]
+    fn nested_sheets_reference_already_announced_owners() {
+        let mut folder = window(3, 0);
+        folder.owner = Some(2);
+        let mut save = window(2, 0);
+        save.owner = Some(1);
+        let mut announced = Vec::new();
+        for order in controller().window_orders(&[folder, save, window(1, 0)]) {
+            if let WindowingOrder::Window(WindowOrder {
+                window_id,
+                body: WindowOrderBody::State(state),
+                ..
+            }) = order
+            {
+                announced.push((window_id, state));
+            }
+        }
+        let [(document_id, document), (save_id, save), (_, folder)] = announced.as_slice() else {
+            panic!("expected the document and both sheets");
+        };
+        assert_eq!(document.title.as_deref(), Some("1"));
+        assert_eq!(save.owner_window_id, Some(*document_id));
+        assert_eq!(folder.owner_window_id, Some(*save_id));
+    }
+
+    fn connected_controller() -> (Controller, GraphicsPipelineClient, mpsc::UnboundedReceiver<ServerEvent>) {
+        struct Client;
+        impl GraphicsPipelineHandler for Client {
+            fn capabilities(&self) -> Vec<CapabilitySet> {
+                vec![CapabilitySet::V10_7 {
+                    flags: CapabilitiesV107Flags::AVC_DISABLED,
+                }]
+            }
+        }
+
+        let mut controller = controller();
+        controller.generation = current_generation();
+        controller.rail_ready = true;
+        let (events, rx) = mpsc::unbounded_channel();
+        controller.events = Some(events);
+        let mut gfx = GraphicsPipelineServer::new(Box::new(crate::server::GfxHandler));
+        gfx.start(1).unwrap();
+        let mut client = GraphicsPipelineClient::new(Box::new(Client), None);
+        let initial = encode_vec(client.start(1).unwrap()[0].as_ref()).unwrap();
+        for message in gfx.process(1, &initial).unwrap() {
+            client.process(1, &encode_vec(message.as_ref()).unwrap()).unwrap();
+        }
+        controller.gfx = Some(Arc::new(std::sync::Mutex::new(gfx)));
+        (controller, client, rx)
+    }
+
+    // oracle: spec MS-RDPERP §1.3.2.4 RAIL Virtual Channel Messages and §3.3.5.2.2.1 Processing Execute PDU
+    #[tokio::test]
+    async fn execute_after_handshake_survives_pending_desktop_sync() {
+        let (mut controller, _client, mut rx) = connected_controller();
+        Arc::get_mut(&mut controller.config)
+            .unwrap()
+            .publications
+            .insert("pattern".into(), Publication::TestPattern);
+        let request = ExecutePdu {
+            flags: 0,
+            executable: "||pattern".into(),
+            working_directory: String::new(),
+            arguments: String::new(),
+        };
+        controller.on_rail(RailPdu::Execute(request)).await;
+        assert!(rx.try_recv().is_err());
+
+        controller.desktop_synchronized();
+        let ServerEvent::StaticChannelWithCompletion { payload, .. } = rx.try_recv().unwrap() else {
+            panic!("expected an Execute Result");
+        };
+        assert!(matches!(
+            decode::<RailPdu>(&payload).unwrap(),
+            RailPdu::ExecuteResult(ExecuteResultPdu { result: ExecuteResult::Ok, executable, .. }) if executable == "||pattern"
+        ));
+    }
+
+    // oracle: mutant a discarded snapshot lets the server send pixels for an unannounced window
+    #[tokio::test]
+    async fn discarded_desktop_snapshot_disconnects_before_pixels() {
+        let (mut controller, _client, mut rx) = connected_controller();
+        controller.test_pattern = Some(TestPattern::new());
+        controller.poll_count = CAPTURE_EVERY - 1;
+        tokio::join!(controller.poll(), async {
+            let request = rx.recv().await.unwrap();
+            assert!(matches!(request, ServerEvent::WindowingOrders(_)));
+            drop(request);
+        });
+        assert!(matches!(rx.try_recv(), Ok(ServerEvent::Disconnect(_))));
+        assert!(rx.try_recv().is_err());
+    }
+
+    // oracle: spec MS-RDPEGFX §3.2.5.18 Processing an RDPGFX_CAPS_ADVERTISE_PDU message
+    // oracle: spec MS-RDPEGFX §2.2.2.20 RDPGFX_MAP_SURFACE_TO_WINDOW_PDU
+    #[test]
+    fn graphics_readvertisement_repaints_unchanged_windows() {
+        let (mut controller, mut client, mut rx) = connected_controller();
+        let orders = controller.window_orders(&[window(42, 0), window(43, 0)]);
+        let ids: BTreeMap<_, _> = orders
+            .iter()
+            .filter_map(|order| {
+                let WindowingOrder::Window(window) = order else {
+                    return None;
+                };
+                let WindowOrderBody::State(state) = &window.body else {
+                    return None;
+                };
+                Some((state.title.as_deref()?, u64::from(window.window_id)))
+            })
+            .collect();
+        for (round, native_ids) in [[42, 43], [43, 42]].into_iter().enumerate() {
+            if round != 0 {
+                let advertise = encode_vec(&client.request_protocol_reset().unwrap()).unwrap();
+                let mut gfx = controller.gfx.as_ref().unwrap().lock().unwrap();
+                for message in gfx.process(1, &advertise).unwrap() {
+                    client.process(1, &encode_vec(message.as_ref()).unwrap()).unwrap();
+                }
+            }
+            assert!(client.is_active());
+            for id in native_ids {
+                controller.present(Capture {
+                    id,
+                    width: 1,
+                    height: 1,
+                    bgrx: vec![1, 2, u8::try_from(id).unwrap(), 0],
+                });
+            }
+            while let Ok(ServerEvent::Egfx(EgfxServerMessage::SendMessages { messages })) = rx.try_recv() {
+                for message in messages {
+                    let packet = decode::<DrdynvcServerPdu>(&message.encode_unframed_pdu().unwrap()).unwrap();
+                    let DrdynvcServerPdu::Data(DrdynvcDataPdu::Data(data)) = packet else {
+                        panic!("expected a single DVC packet for a one-pixel update");
+                    };
+                    client.process(1, data.data()).unwrap();
+                }
+            }
+            let pixels: BTreeMap<_, _> = client
+                .drain_window_updates()
+                .into_iter()
+                .map(|update| (update.window_id, update.data))
+                .collect();
+            assert_eq!(pixels[&ids["42"]], [42, 2, 1, 255]);
+            assert_eq!(pixels[&ids["43"]], [43, 2, 1, 255]);
+        }
+    }
 
     // oracle: spec Apple Developer Documentation, NSWindow.Level §Discussion
     // oracle: spec MS-RDPERP §2.2.1.3.3.2.1 Actively Monitored Desktop
@@ -1001,6 +1370,7 @@ mod tests {
         NativeWindow {
             id,
             pid: 1,
+            owner: None,
             layer,
             bounds: Bounds {
                 x: 0,
@@ -1009,7 +1379,7 @@ mod tests {
                 height: 1,
             },
             minimized: false,
-            title: None,
+            title: Some(id.to_string()),
         }
     }
 }

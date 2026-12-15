@@ -11,7 +11,7 @@ use ironrdp_acceptor::Acceptor;
 use ironrdp_core::{ReadCursor, impl_as_any};
 use ironrdp_pdu::gcc::ChannelName;
 use ironrdp_pdu::{PduResult, pdu_other_err};
-use ironrdp_rail::{HandshakePdu, RailPdu, RailPduDirection};
+use ironrdp_rail::{HandshakeExPdu, RailPdu, RailPduDirection};
 use ironrdp_server::StaticChannelFactory;
 use ironrdp_svc::{ChannelFlags, SvcMessage, SvcProcessor, SvcServerProcessor};
 use tokio::sync::mpsc;
@@ -20,8 +20,7 @@ use tracing::warn;
 use crate::controller::{ControllerEvent, GENERATION};
 
 pub(crate) const CHANNEL: [u8; 8] = *b"rail\0\0\0\0";
-/// Build number reported in the Handshake PDU; Windows Server 2008 R2 SP1 is the lowest build with all features the
-/// server uses ([MS-RDPERP] 2.2.2.2.1).
+/// Server build number reported in the RAIL handshake.
 const BUILD_NUMBER: u32 = 7601;
 /// Largest inbound RAIL message, a bound on fragment reassembly.
 const MAX_MESSAGE_SIZE: usize = 64 * 1024;
@@ -36,6 +35,7 @@ impl StaticChannelFactory for RailFactory {
         acceptor.attach_static_channel(RailServer {
             generation,
             controller: self.controller.clone(),
+            handshaken: false,
         });
     }
 }
@@ -44,6 +44,7 @@ impl StaticChannelFactory for RailFactory {
 struct RailServer {
     generation: u64,
     controller: mpsc::Sender<ControllerEvent>,
+    handshaken: bool,
 }
 
 impl_as_any!(RailServer);
@@ -58,8 +59,10 @@ impl SvcProcessor for RailServer {
     }
 
     fn start(&mut self) -> PduResult<Vec<SvcMessage>> {
-        let handshake = RailPdu::Handshake(HandshakePdu {
+        self.handshaken = false;
+        let handshake = RailPdu::HandshakeEx(HandshakeExPdu {
             build_number: BUILD_NUMBER,
+            flags: HandshakeExPdu::HIDEF,
         });
         Ok(vec![
             SvcMessage::from(handshake).with_flags(ChannelFlags::SHOW_PROTOCOL),
@@ -73,18 +76,67 @@ impl SvcProcessor for RailServer {
             warn!(?pdu, "Ignoring a server-to-client RAIL PDU sent by the client");
             return Ok(Vec::new());
         }
-        if self
-            .controller
-            .try_send(ControllerEvent::Rail {
-                generation: self.generation,
-                pdu,
-            })
-            .is_err()
-        {
-            warn!("Controller is backlogged; dropping a RAIL PDU");
+        if let RailPdu::Handshake(_) = pdu {
+            self.handshaken = true;
+            return Ok(Vec::new());
+        }
+        if !self.handshaken {
+            return Err(pdu_other_err!("expected client RAIL handshake"));
+        }
+        let required = matches!(pdu, RailPdu::ClientStatus(_) | RailPdu::Execute(_));
+        match self.controller.try_send(ControllerEvent::Rail {
+            generation: self.generation,
+            pdu,
+        }) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) if !required => {
+                warn!("Controller is backlogged; dropping a RAIL window control");
+            }
+            Err(_) => return Err(pdu_other_err!("RAIL controller queue unavailable")),
         }
         Ok(Vec::new())
     }
 }
 
 impl SvcServerProcessor for RailServer {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // oracle: spec MS-RDPERP §2.2.2.2.3 HandshakeEx PDU and §3.3.5.2.1.2 Sending HandshakeEx PDU
+    #[test]
+    fn enhanced_session_starts_with_hidef_handshake() {
+        let (controller, _rx) = mpsc::channel(1);
+        let mut server = RailServer {
+            generation: 1,
+            controller,
+            handshaken: false,
+        };
+        let messages = server.start().unwrap();
+        let bytes = messages[0].encode_unframed_pdu().unwrap();
+        assert_eq!(&bytes[..4], &[0x13, 0, 12, 0]);
+        assert_eq!(bytes[8] & 1, 1);
+    }
+
+    // oracle: spec MS-RDPERP §3.1.5.2 Processing Handshake PDU
+    #[test]
+    fn execute_before_client_handshake_never_reaches_the_controller() {
+        let (controller, mut rx) = mpsc::channel(1);
+        let mut server = RailServer {
+            generation: 1,
+            controller,
+            handshaken: false,
+        };
+        server.start().unwrap();
+        let execute = ironrdp_core::encode_vec(&RailPdu::Execute(ironrdp_rail::ExecutePdu {
+            flags: 0,
+            executable: "||fixture".into(),
+            working_directory: String::new(),
+            arguments: String::new(),
+        }))
+        .unwrap();
+        let _ = server.process(&execute);
+        assert!(rx.try_recv().is_err());
+    }
+}

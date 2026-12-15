@@ -9,6 +9,7 @@ use ironrdp_acceptor::RemoteAppCapabilities;
 use ironrdp_egfx::pdu::{CapabilitiesAdvertisePdu, CapabilitySet};
 use ironrdp_egfx::server::GraphicsPipelineHandler;
 use ironrdp_pdu::rdp::capability_sets::{Rail, RailSupportLevel, WindowList, WindowSupportLevel};
+use ironrdp_pdu::rdp::client_info::ClientInfoFlags;
 use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode};
 use ironrdp_server::{
     ConnectionHandler, ConnectionPolicy, Credentials, DesktopSize, DisplayContext, GfxContext, GfxServerFactory,
@@ -212,7 +213,7 @@ impl GfxServerFactory for Gfx {
     }
 }
 
-struct GfxHandler;
+pub(crate) struct GfxHandler;
 
 impl GraphicsPipelineHandler for GfxHandler {
     fn capabilities_advertise(&mut self, _pdu: &CapabilitiesAdvertisePdu) {}
@@ -230,16 +231,24 @@ impl GraphicsPipelineHandler for GfxHandler {
 struct Connections(mpsc::Sender<ControllerEvent>);
 
 impl ConnectionHandler for Connections {
+    fn on_client_info(&mut self, flags: ClientInfoFlags) -> ServerResult<()> {
+        if !flags.contains(ClientInfoFlags::RAIL | ClientInfoFlags::HIDEF_RAIL_SUPPORTED) {
+            return Err(ServerError::reason("client info", "Enhanced RemoteApp required"));
+        }
+        Ok(())
+    }
+
     fn on_remote_app_capabilities(&mut self, capabilities: Option<&RemoteAppCapabilities>) -> ServerResult<()> {
-        if capabilities.is_none() {
-            warn!("Rejecting a client that did not negotiate RemoteApp");
+        if !capabilities.is_some_and(|caps| caps.window_list.support_level == WindowSupportLevel::SupportedEx) {
+            warn!("Rejecting a client without extended RemoteApp window support");
             return Err(ServerError::new(
-                "RemoteApp required",
+                "extended RemoteApp window support required",
                 ServerErrorKind::ErrorInfo(ErrorInfo::ProtocolIndependentCode(
                     ProtocolIndependentCode::ServerDeniedConnection,
                 )),
             ));
         }
+
         Ok(())
     }
 
@@ -260,5 +269,32 @@ impl ConnectionHandler for Connections {
             warn!("Controller did not receive the disconnect");
         }
         PostConnectionAction::Continue
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // oracle: spec MS-RDPBCGR §2.2.1.11.1.1 Info Packet and MS-RDPERP §3.3.5.1.3 Processing Client Info PDU
+    #[test]
+    fn enhanced_only_server_requires_both_client_info_flags() {
+        let (tx, _rx) = mpsc::channel(1);
+        let mut handler = Connections(tx);
+        assert!(handler.on_client_info(ClientInfoFlags::RAIL).is_err());
+        assert!(handler.on_client_info(ClientInfoFlags::HIDEF_RAIL_SUPPORTED).is_err());
+        handler
+            .on_client_info(ClientInfoFlags::RAIL | ClientInfoFlags::HIDEF_RAIL_SUPPORTED)
+            .unwrap();
+    }
+
+    // oracle: spec MS-RDPERP §2.2.1.3.1.2.1 New or Existing Window (ClientAreaWidth and ClientAreaHeight)
+    #[test]
+    fn client_area_orders_require_extended_window_support() {
+        let (tx, _rx) = mpsc::channel(1);
+        let mut handler = Connections(tx);
+        let mut caps = remote_app_capabilities();
+        caps.window_list.support_level = WindowSupportLevel::Supported;
+        assert!(handler.on_remote_app_capabilities(Some(&caps)).is_err());
     }
 }

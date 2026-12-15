@@ -79,6 +79,7 @@ pub(crate) struct Bounds {
 pub(crate) struct NativeWindow {
     pub(crate) id: u32,
     pub(crate) pid: i32,
+    pub(crate) owner: Option<u32>,
     /// Window server level: 0 for document windows, higher for menus, popups, and panels.
     pub(crate) layer: i64,
     pub(crate) bounds: Bounds,
@@ -86,6 +87,12 @@ pub(crate) struct NativeWindow {
     pub(crate) minimized: bool,
     /// Available only with Screen Recording permission.
     pub(crate) title: Option<String>,
+}
+
+impl NativeWindow {
+    pub(crate) fn is_popup(&self) -> bool {
+        self.layer != 0 || self.owner.is_some()
+    }
 }
 
 /// Main display size in points, which is also the RDP desktop size.
@@ -136,6 +143,7 @@ pub(crate) fn list_windows(pids: &[i32]) -> Vec<NativeWindow> {
         windows.push(NativeWindow {
             id,
             pid,
+            owner: None,
             layer,
             bounds,
             minimized: !on_screen,
@@ -143,6 +151,85 @@ pub(crate) fn list_windows(pids: &[i32]) -> Vec<NativeWindow> {
         });
     }
     windows
+}
+
+/// Reconciles off-screen window server entries and focused sheets with Accessibility.
+pub(crate) fn reconcile_windows(pid: i32, windows: &mut Vec<NativeWindow>) -> anyhow::Result<()> {
+    if !windows.iter().any(|window| window.pid == pid) || (windows.len() == 1 && !windows[0].minimized) {
+        return Ok(());
+    }
+    // SAFETY: Creating an application element has no preconditions.
+    let app = unsafe { AXUIElement::new_application(pid) };
+    ax_check(
+        // SAFETY: The timeout is a positive number of seconds on a valid application element.
+        unsafe { app.set_messaging_timeout(0.1) },
+        "AXUIElementSetMessagingTimeout",
+    )?;
+
+    if windows.iter().any(|window| window.pid == pid && window.minimized) {
+        let elements = ax_attribute(&app, "AXWindows")?;
+        // SAFETY: AXWindows is a CFArray of AXUIElement.
+        let elements: &CFArray<AXUIElement> = unsafe { &*(core::ptr::from_ref::<CFType>(&elements).cast()) };
+        let bounds = elements
+            .iter()
+            .map(|element| ax_bounds(&element))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        // CoreGraphics can retain a closed window long after AXWindows has dropped it.
+        windows.retain(|window| window.pid != pid || !window.minimized || bounds.contains(&window.bounds));
+    }
+
+    // Panels and menus belong with the application's main document, not the first window in the list.
+    if windows.iter().any(|window| window.pid == pid && window.layer != 0)
+        && let Ok(main) = ax_attribute(&app, "AXMainWindow")
+        && let Some(main) = main.downcast_ref::<AXUIElement>()
+        && let Some(index) = unique_window(windows, pid, ax_bounds(main)?)
+        && windows[index].layer == 0
+    {
+        let id = windows[index].id;
+        for window in windows
+            .iter_mut()
+            .filter(|window| window.pid == pid && window.layer != 0)
+        {
+            window.owner = Some(id);
+        }
+    }
+    let Ok(mut element) = ax_attribute(&app, "AXFocusedWindow") else {
+        return Ok(());
+    };
+    let focused = element
+        .downcast_ref::<AXUIElement>()
+        .context("invalid AXFocusedWindow")?;
+    let Some(index) = unique_window(windows, pid, ax_bounds(focused)?) else {
+        return Ok(());
+    };
+    let mut child = index;
+    for _ in 0..windows.len() {
+        let sheet = element.downcast_ref::<AXUIElement>().context("invalid sheet element")?;
+        if ax_string(sheet, "AXRole").as_deref() != Some("AXSheet") {
+            break;
+        }
+        element = ax_attribute(sheet, "AXParent")?;
+        let parent = element.downcast_ref::<AXUIElement>().context("invalid sheet parent")?;
+        let Some(owner) = unique_window(windows, pid, ax_bounds(parent)?).filter(|owner| *owner != child) else {
+            break;
+        };
+        windows[child].owner = Some(windows[owner].id);
+        child = owner;
+    }
+    // CoreGraphics can list a document before its key modal panel.
+    if is_active(pid) {
+        windows[..=index].rotate_right(1);
+    }
+    Ok(())
+}
+
+fn unique_window(windows: &[NativeWindow], pid: i32, bounds: Bounds) -> Option<usize> {
+    let mut matches = windows
+        .iter()
+        .enumerate()
+        .filter(|(_, window)| window.pid == pid && !window.minimized && window.bounds == bounds);
+    let (index, _) = matches.next()?;
+    matches.next().is_none().then_some(index)
 }
 
 fn cf_key(key: &CFString) -> &NSString {
@@ -253,6 +340,28 @@ pub(crate) fn activate(pid: i32) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub(crate) fn is_active(pid: i32) -> bool {
+    running_application(pid).is_some_and(|app| app.isActive())
+}
+
+/// Checks the actual desktop, including windows excluded from the RemoteApp capture.
+pub(crate) fn check_pointer_target(pid: i32, x: u16, y: u16) -> anyhow::Result<()> {
+    // SAFETY: Creating the system-wide element has no preconditions.
+    let system = unsafe { AXUIElement::new_system_wide() };
+    let mut hit = core::ptr::null();
+    // SAFETY: `hit` is a valid out pointer for a retained element.
+    let result = unsafe { system.copy_element_at_position(f32::from(x), f32::from(y), NonNull::from(&mut hit)) };
+    ax_check(result, "AXUIElementCopyElementAtPosition")?;
+    let hit = NonNull::new(hit.cast_mut()).context("no element at pointer")?;
+    // SAFETY: The copy rule transfers ownership of the non-null element.
+    let hit = unsafe { CFRetained::from_raw(hit) };
+    let mut target = 0;
+    // SAFETY: `target` is a valid process ID out pointer.
+    ax_check(unsafe { hit.pid(NonNull::from(&mut target)) }, "AXUIElementGetPid")?;
+    ensure!(target == pid, "pointer is over process {target}, not {pid}");
+    Ok(())
+}
+
 /// A window control request applied through Accessibility.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WindowAction {
@@ -273,13 +382,12 @@ pub(crate) async fn window_action(window: &NativeWindow, action: WindowAction) -
     let window_id = window.id;
     loop {
         // Refresh the snapshot because bounds and title can change while Accessibility exposes the new window.
-        if let Some(current) = list_windows(&[window.pid])
+        let current = list_windows(&[window.pid])
             .into_iter()
             .find(|current| current.id == window_id)
-        {
-            if window_action_once(&current, action)? {
-                return Ok(());
-            }
+            .context("window closed before the action could be applied")?;
+        if window_action_once(&current, action)? {
+            return Ok(());
         }
         if Instant::now() >= deadline {
             bail!("no Accessibility window matches window {window_id}");
@@ -301,15 +409,7 @@ fn window_action_once(window: &NativeWindow, action: WindowAction) -> anyhow::Re
 
     let mut matches = Vec::new();
     for element in windows.iter() {
-        let Ok(position) = ax_point(&element, "AXPosition") else {
-            continue;
-        };
-        let Ok(size) = ax_size(&element, "AXSize") else {
-            continue;
-        };
-        let same_bounds = (round_i32(position.x), round_i32(position.y)) == (window.bounds.x, window.bounds.y)
-            && (round_u32(size.width), round_u32(size.height)) == (window.bounds.width, window.bounds.height);
-        if !same_bounds {
+        if ax_bounds(&element).ok() != Some(window.bounds) {
             continue;
         }
         if let Some(title) = &window.title {
@@ -336,6 +436,10 @@ fn window_action_once(window: &NativeWindow, action: WindowAction) -> anyhow::Re
                 "AXPosition",
                 CGPoint::new(f64::from(bounds.x), f64::from(bounds.y)),
             )?;
+            // Fixed-size panels accept AXPosition but reject even a redundant AXSize write.
+            if (bounds.width, bounds.height) == (window.bounds.width, window.bounds.height) {
+                return Ok(true);
+            }
             ax_set_size(
                 element,
                 "AXSize",
@@ -377,12 +481,15 @@ fn ax_value<T: Default>(element: &AXUIElement, name: &'static str, kind: AXValue
     Ok(out)
 }
 
-fn ax_point(element: &AXUIElement, name: &'static str) -> anyhow::Result<CGPoint> {
-    ax_value(element, name, AXValueType::CGPoint)
-}
-
-fn ax_size(element: &AXUIElement, name: &'static str) -> anyhow::Result<CGSize> {
-    ax_value(element, name, AXValueType::CGSize)
+fn ax_bounds(element: &AXUIElement) -> anyhow::Result<Bounds> {
+    let position: CGPoint = ax_value(element, "AXPosition", AXValueType::CGPoint)?;
+    let size: CGSize = ax_value(element, "AXSize", AXValueType::CGSize)?;
+    Ok(Bounds {
+        x: round_i32(position.x),
+        y: round_i32(position.y),
+        width: round_u32(size.width),
+        height: round_u32(size.height),
+    })
 }
 
 fn ax_string(element: &AXUIElement, name: &'static str) -> Option<String> {
@@ -460,6 +567,7 @@ pub(crate) enum InputEvent {
         pressed: bool,
     },
     Scroll {
+        pointer: (u16, u16),
         vertical: i32,
         horizontal: i32,
     },
@@ -505,8 +613,16 @@ pub(crate) fn post_input(event: InputEvent, pressed_buttons: &mut u8) -> anyhow:
             };
             CGEvent::new_mouse_event(None, kind, CGPoint::new(x, y), cg_button)
         }
-        InputEvent::Scroll { vertical, horizontal } => {
-            CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Pixel, 2, vertical, horizontal, 0)
+        InputEvent::Scroll {
+            pointer: (x, y),
+            vertical,
+            horizontal,
+        } => {
+            let event = CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Pixel, 2, vertical, horizontal, 0);
+            if let Some(event) = &event {
+                CGEvent::set_location(Some(event), CGPoint::new(f64::from(x), f64::from(y)));
+            }
+            event
         }
         InputEvent::Key { keycode, pressed } => CGEvent::new_keyboard_event(None, keycode, pressed),
         InputEvent::Unicode { units, len, pressed } => {
