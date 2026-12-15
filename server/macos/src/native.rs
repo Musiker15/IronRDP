@@ -252,7 +252,7 @@ pub(crate) fn reconcile_windows(pid: i32, windows: &mut Vec<NativeWindow>) -> an
     if windows.iter().any(|window| window.pid == pid && window.layer != 0)
         && let Ok(main) = ax_attribute(&app, "AXMainWindow")
         && let Some(main) = main.downcast_ref::<AXUIElement>()
-        && let Some(index) = unique_window(windows, pid, ax_bounds(main)?)
+        && let Some(index) = unique_window(windows, pid, ax_bounds(main)?, || ax_string(main, "AXTitle"))
         && windows[index].layer == 0
     {
         let id = windows[index].id;
@@ -269,7 +269,7 @@ pub(crate) fn reconcile_windows(pid: i32, windows: &mut Vec<NativeWindow>) -> an
     let focused = element
         .downcast_ref::<AXUIElement>()
         .context("invalid AXFocusedWindow")?;
-    let Some(index) = unique_window(windows, pid, ax_bounds(focused)?) else {
+    let Some(index) = unique_window(windows, pid, ax_bounds(focused)?, || ax_string(focused, "AXTitle")) else {
         return Ok(());
     };
     let mut child = index;
@@ -280,7 +280,9 @@ pub(crate) fn reconcile_windows(pid: i32, windows: &mut Vec<NativeWindow>) -> an
         }
         element = ax_attribute(sheet, "AXParent")?;
         let parent = element.downcast_ref::<AXUIElement>().context("invalid sheet parent")?;
-        let Some(owner) = unique_window(windows, pid, ax_bounds(parent)?).filter(|owner| *owner != child) else {
+        let Some(owner) = unique_window(windows, pid, ax_bounds(parent)?, || ax_string(parent, "AXTitle"))
+            .filter(|owner| *owner != child)
+        else {
             break;
         };
         windows[child].owner = Some(windows[owner].id);
@@ -293,13 +295,33 @@ pub(crate) fn reconcile_windows(pid: i32, windows: &mut Vec<NativeWindow>) -> an
     Ok(())
 }
 
-fn unique_window(windows: &[NativeWindow], pid: i32, bounds: Bounds) -> Option<usize> {
-    let mut matches = windows
+fn unique_window(
+    windows: &[NativeWindow],
+    pid: i32,
+    bounds: Bounds,
+    title: impl FnOnce() -> Option<String>,
+) -> Option<usize> {
+    let candidates = windows
         .iter()
         .enumerate()
         .filter(|(_, window)| window.pid == pid && !window.minimized && window.bounds == bounds);
+    let mut matches = candidates.clone();
     let (index, _) = matches.next()?;
-    matches.next().is_none().then_some(index)
+    if matches.next().is_none() {
+        return Some(index);
+    }
+    // Read AXTitle only for coincident windows, and never rule out a candidate with an unknown title.
+    let title = title()?;
+    let mut by_title = None;
+    for (index, window) in candidates {
+        if window.title.as_ref()? == &title {
+            if by_title.is_some() {
+                return None;
+            }
+            by_title = Some(index);
+        }
+    }
+    by_title
 }
 
 fn cf_key(key: &CFString) -> &NSString {
@@ -1055,6 +1077,41 @@ mod tests {
         let icon = render_icon(&image, 16).unwrap();
         assert_eq!(&icon.bits_color[..8], &[0, 0, 255, 255, 0, 0, 0, 0]);
         assert_eq!(&icon.bits_mask[..2], &[0x7f, 0xff]);
+    }
+
+    // oracle: reference AppKit sheet 2089 on document 1324, coincident with document 1378
+    #[test]
+    fn overlapping_documents_require_a_unique_known_sheet_parent() {
+        let main = NativeWindow {
+            id: 1324,
+            pid: 11436,
+            owner: None,
+            layer: 0,
+            bounds: Bounds {
+                x: 1050,
+                y: 174,
+                width: 640,
+                height: 452,
+            },
+            minimized: false,
+            title: Some("IronRDP Fixture Main".into()),
+        };
+        let second = NativeWindow {
+            id: 1378,
+            title: Some("IronRDP Fixture Second".into()),
+            ..main
+        };
+        let mut windows = [second, main];
+        let bounds = windows[0].bounds;
+        let title = || Some("IronRDP Fixture Main".into());
+        let parent = unique_window(&windows, 11436, bounds, title).unwrap();
+        assert_eq!(windows[parent].id, 1324);
+
+        // oracle: mutant missing or duplicate titles silently assign the sheet to the wrong document
+        windows[0].title = None;
+        assert_eq!(unique_window(&windows, 11436, bounds, title), None);
+        windows[0].title = title();
+        assert_eq!(unique_window(&windows, 11436, bounds, title), None);
     }
 
     // oracle: reference AppKit fixture windows 1499 and 1503, only 1503 miniaturized at identical bounds

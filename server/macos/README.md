@@ -60,6 +60,7 @@ These checks do not isolate the shared desktop: focus and stacking can change be
 Scancode input maps physical key positions rather than translating through the active keyboard layout.
 RDP Unicode input is supported, but input methods and keyboard-layout compatibility have not been validated.
 RAIL window actions require a unique Accessibility match in both directions.
+When visible documents share the same bounds, the server uses their titles to identify a sheet's owner only if all titles are available and exactly one matches.
 The server uses the minimized state to distinguish otherwise identical windows and refuses ambiguous actions.
 Clipboard redirection, cursor shapes, audio, and drive redirection are not implemented.
 
