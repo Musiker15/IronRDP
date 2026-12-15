@@ -22,8 +22,8 @@ use objc2_core_graphics::{
     CGBitmapContextCreate, CGColorSpace, CGContext, CGDataProvider, CGDisplayBounds, CGEvent, CGEventTapLocation,
     CGEventType, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, CGMainDisplayID, CGMouseButton,
     CGPreflightPostEventAccess, CGPreflightScreenCaptureAccess, CGScrollEventUnit, CGWindowListCopyWindowInfo,
-    CGWindowListOption, kCGNullWindowID, kCGWindowBounds, kCGWindowIsOnscreen, kCGWindowLayer, kCGWindowName,
-    kCGWindowNumber, kCGWindowOwnerPID,
+    CGWindowListCreate, CGWindowListOption, kCGNullWindowID, kCGWindowBounds, kCGWindowIsOnscreen, kCGWindowLayer,
+    kCGWindowName, kCGWindowNumber, kCGWindowOwnerPID,
 };
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString};
 use objc2_screen_capture_kit::{
@@ -103,15 +103,13 @@ pub(crate) fn main_display_size() -> (u16, u16) {
 }
 
 /// Lists the windows owned by `pids`, on-screen windows topmost first.
-pub(crate) fn list_windows(pids: &[i32]) -> Vec<NativeWindow> {
+pub(crate) fn list_windows(pids: &[i32]) -> anyhow::Result<Vec<NativeWindow>> {
     if pids.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     // Off-screen windows are listed too, so that a minimized window is not mistaken for a closed one.
     let options = CGWindowListOption::OptionAll | CGWindowListOption::ExcludeDesktopElements;
-    let Some(list) = CGWindowListCopyWindowInfo(options, kCGNullWindowID) else {
-        return Vec::new();
-    };
+    let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID).context("window list unavailable")?;
     // SAFETY: CFArray and NSArray are toll-free bridged, and the window list holds dictionaries.
     let list: &NSArray<NSDictionary<NSString, objc2::runtime::AnyObject>> =
         unsafe { &*(core::ptr::from_ref::<CFArray>(&list).cast()) };
@@ -151,7 +149,23 @@ pub(crate) fn list_windows(pids: &[i32]) -> Vec<NativeWindow> {
             title,
         });
     }
-    windows
+    // Only the on-screen query guarantees front-to-back order, including after a restore.
+    if 1 < windows.len() {
+        let options = CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
+        let order = CGWindowListCreate(options, kCGNullWindowID).context("window stacking order unavailable")?;
+        let indices = 0..order.count();
+        windows.sort_by_cached_key(|window| {
+            indices
+                .clone()
+                .find(|&index| {
+                    // SAFETY: The index is in bounds and CGWindowListCreate stores integer IDs, not CF objects.
+                    let id = unsafe { order.value_at_index(index) }.addr();
+                    u32::try_from(id) == Ok(window.id)
+                })
+                .unwrap_or(isize::MAX)
+        });
+    }
+    Ok(windows)
 }
 
 struct AxWindow {
@@ -475,7 +489,7 @@ pub(crate) async fn window_action(window: &NativeWindow, action: WindowAction) -
     let window_id = window.id;
     loop {
         // Refresh the snapshot because bounds and title can change while Accessibility exposes the new window.
-        let snapshot = list_windows(&[window.pid]);
+        let snapshot = list_windows(&[window.pid])?;
         let current = snapshot
             .iter()
             .find(|current| current.id == window_id)

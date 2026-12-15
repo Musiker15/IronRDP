@@ -725,7 +725,14 @@ impl Controller {
 
         let pids: Vec<i32> = self.apps.keys().copied().collect();
         // Only a window once shown counts while off screen, as minimized; apps own many hidden windows.
-        let mut current = native::list_windows(&pids);
+        let mut current = match native::list_windows(&pids) {
+            Ok(windows) => windows,
+            Err(error) => {
+                warn!(%error, "Window enumeration failed; disconnecting the client");
+                self.disconnect(ProtocolIndependentCode::RpcInitiatedDisconnect);
+                return;
+            }
+        };
         current.retain(|window| {
             !window.minimized
                 || self
