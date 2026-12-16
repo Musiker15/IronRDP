@@ -111,6 +111,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
+ "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -5057,11 +5058,11 @@ dependencies = [
 [[package]]
 name = "now-browser-pdu"
 version = "0.1.0"
-source = "git+https://github.com/Devolutions/now-libraries?rev=9ce8dc5bb83d40ee9b2c0578cdcfb3ade5da1498#9ce8dc5bb83d40ee9b2c0578cdcfb3ade5da1498"
+source = "git+https://github.com/Devolutions/now-libraries?rev=88d136b2e8bde26fd7ae375fb905acd311036252#88d136b2e8bde26fd7ae375fb905acd311036252"
 dependencies = [
  "bitflags 2.13.2",
  "ironrdp-core 0.2.1",
- "now-proto-pdu 0.5.0 (git+https://github.com/Devolutions/now-libraries?rev=9ce8dc5bb83d40ee9b2c0578cdcfb3ade5da1498)",
+ "now-proto-pdu 0.5.0 (git+https://github.com/Devolutions/now-libraries?rev=88d136b2e8bde26fd7ae375fb905acd311036252)",
 ]
 
 [[package]]
@@ -5090,7 +5091,7 @@ dependencies = [
 [[package]]
 name = "now-proto-pdu"
 version = "0.5.0"
-source = "git+https://github.com/Devolutions/now-libraries?rev=9ce8dc5bb83d40ee9b2c0578cdcfb3ade5da1498#9ce8dc5bb83d40ee9b2c0578cdcfb3ade5da1498"
+source = "git+https://github.com/Devolutions/now-libraries?rev=88d136b2e8bde26fd7ae375fb905acd311036252#88d136b2e8bde26fd7ae375fb905acd311036252"
 dependencies = [
  "bitflags 2.13.2",
  "ironrdp-core 0.2.1",
@@ -7964,7 +7965,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
