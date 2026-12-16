@@ -283,7 +283,7 @@ impl MacClipboard {
                     warn!("remote offered files without negotiated file clipboard support");
                     return;
                 }
-                self.start_lazy_offer(files, clip_data_id);
+                self.start_lazy_offer(files, clip_data_id, None);
             }
             BackendEvent::FileContentsResponse {
                 stream_id,
@@ -352,17 +352,7 @@ impl MacClipboard {
         self.remote_pending_since = None;
         self.local_files.clear();
 
-        let mut roots = read_local_files()
-            .into_iter()
-            .filter(|path| !path.starts_with(&self.download_root))
-            .collect::<Vec<_>>();
-        roots.sort();
-        roots.dedup();
-        if self
-            .capabilities
-            .contains(ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED)
-            && self.advertise_local_files(&roots)
-        {
+        if self.offer_files() {
             return;
         }
 
@@ -376,6 +366,36 @@ impl MacClipboard {
         }
         self.proxy
             .send_clipboard_message(ClipboardMessage::SendInitiateCopy(formats));
+    }
+
+    /// Offers files from the general pasteboard without advertising text or images.
+    ///
+    /// Embedders that manage their own pasteboard changes call this instead of forwarding
+    /// `on_ready`, `on_request_format_list` and format callbacks to the backend.
+    /// Forward negotiated capabilities, locks and file contents, and keep calling [`Self::poll`].
+    /// Returns false if there are no files to offer.
+    pub fn offer_files(&mut self) -> bool {
+        if !self
+            .capabilities
+            .contains(ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED)
+        {
+            return false;
+        }
+        let mut roots = read_local_files()
+            .into_iter()
+            .filter(|path| !path.starts_with(&self.download_root))
+            .collect::<Vec<_>>();
+        roots.sort();
+        roots.dedup();
+        self.advertise_local_files(&roots)
+    }
+
+    /// Retires a file offer when the embedder detects a new local or remote copy.
+    /// Locked snapshots remain available until the peer unlocks them.
+    pub fn clear_file_offer(&mut self) {
+        self.clear_owned_pasteboard();
+        self.clear_lazy_offer();
+        self.local_files.clear();
     }
 
     fn advertise_local_files(&mut self, roots: &[PathBuf]) -> bool {
@@ -574,7 +594,26 @@ impl MacClipboard {
         self.clear_local_pasteboard();
     }
 
-    fn start_lazy_offer(&mut self, files: Vec<FileDescriptor>, clip_data_id: Option<u32>) {
+    /// Publishes remote file URLs only if the general pasteboard still has the expected change count.
+    /// Returns the new count on success so an embedder can suppress its own pasteboard change.
+    pub fn publish_files(
+        &mut self,
+        files: Vec<FileDescriptor>,
+        clip_data_id: Option<u32>,
+        expected: isize,
+    ) -> Option<isize> {
+        if !self
+            .capabilities
+            .contains(ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED)
+        {
+            return None;
+        }
+        self.start_lazy_offer(files, clip_data_id, Some(expected));
+        self.last_change_count
+            .filter(|_| self.offer.is_some() && self.owns_pasteboard)
+    }
+
+    fn start_lazy_offer(&mut self, files: Vec<FileDescriptor>, clip_data_id: Option<u32>, expected: Option<isize>) {
         self.clear_lazy_offer();
         self.remote_queue.clear();
         self.remote_pending = None;
@@ -712,7 +751,7 @@ impl MacClipboard {
             clip_data_id,
         });
 
-        if let Err(error) = self.set_local_files(&roots) {
+        if let Err(error) = self.set_local_files(&roots, expected) {
             warn!(%error, "cannot publish lazy clipboard file URLs");
             self.clear_lazy_offer();
         }
@@ -741,7 +780,7 @@ impl MacClipboard {
         ))
     }
 
-    fn set_local_files(&mut self, paths: &[PathBuf]) -> Result<(), String> {
+    fn set_local_files(&mut self, paths: &[PathBuf], expected: Option<isize>) -> Result<(), String> {
         let objects: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = paths
             .iter()
             .filter(|path| path.exists())
@@ -759,6 +798,10 @@ impl MacClipboard {
 
         // SAFETY: Construction requires the main thread and `MacClipboard` is not Send.
         let pasteboard = unsafe { NSPasteboard::generalPasteboard() };
+        // SAFETY: The retained pasteboard is accessed on the main thread.
+        if expected.is_some_and(|count| count != unsafe { pasteboard.changeCount() }) {
+            return Err("the pasteboard changed during file preparation".to_owned());
+        }
         // SAFETY: The retained pasteboard is accessed on the main thread.
         unsafe {
             pasteboard.clearContents();
@@ -2163,7 +2206,7 @@ mod tests {
             (None, "../escape"),
             (Some(".."), "file"),
             (Some("a/../../b"), "file"),
-            (Some("a\\b"), "file"),
+            (Some("a\\..\\b"), "file"),
             (None, "a/b"),
             (None, "a\\b"),
             (None, "a:b"),
