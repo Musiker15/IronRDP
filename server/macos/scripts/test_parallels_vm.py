@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -10,6 +11,78 @@ import unittest
 
 SCRIPT = Path(__file__).with_name("parallels-vm.sh")
 EXECUTABLE = "ironrdp-macos-server"
+
+
+class LaunchAgentTests(unittest.TestCase):
+    # oracle: mutant a login item exposes credentials, splits paths, or starts a desktop instead of an alias.
+    def test_private_loopback_launch(self):
+        with tempfile.TemporaryDirectory(prefix="RDP & test ") as directory:
+            root = Path(directory).resolve()
+            app = root / "IronRDPMacServer.app"
+            binary = app / "Contents/MacOS" / EXECUTABLE
+            binary.parent.mkdir(parents=True)
+            binary.touch(mode=0o700)
+            (app / "Contents/Info.plist").touch()
+            (root / "tls").mkdir()
+            (root / "tls/cert.pem").touch()
+            (root / "tls/key.pem").touch(mode=0o600)
+            credentials = root / "credentials"
+            credentials.write_text("user\nnot-for-the-plist\n")
+            credentials.chmod(0o600)
+            tool = SCRIPT.parent.parent / "packaging/launch-agent.py"
+            command = [sys.executable, str(tool), directory, "--publish", "editor=com.apple.TextEdit"]
+            output = subprocess.check_output(command)
+            self.assertNotIn(b"not-for-the-plist", output)
+            agent = plistlib.loads(output)
+            self.assertEqual(agent["LimitLoadToSessionType"], "Aqua")
+            args = agent["ProgramArguments"]
+            self.assertIn(str(app), args)
+            self.assertEqual(args[args.index("--credentials-file") + 1], str(credentials))
+            self.assertEqual(args[args.index("--bind") + 1], "127.0.0.1:3389")
+            self.assertNotIn("--desktop", args)
+            self.assertEqual(args[-2:], command[-2:])
+            credentials.chmod(0o644)
+            result = subprocess.run(command, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, b"")
+
+
+class ModeTests(unittest.TestCase):
+    # oracle: mutant a desktop profile starts a published program or a RemoteApp profile shares the desktop.
+    def test_profiles_select_only_the_requested_mode(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tool = Path(directory) / "prlctl"
+            tool.write_text("#!/bin/sh\n[ \"$1\" = list ] || exit 1\necho 'IP Addresses: 10.211.55.8'\n")
+            tool.chmod(0o755)
+            for mode in ("desktop", "remoteapp"):
+                with self.subTest(mode=mode):
+                    profile = subprocess.check_output(
+                        ["/bin/bash", str(SCRIPT), "profile"],
+                        env={"PATH": directory + os.pathsep + os.environ["PATH"], "IRONRDP_MODE": mode,
+                             "IRONRDP_PORT": "3391", "IRONRDP_ALIAS": "editor"},
+                        text=True,
+                    )
+                    self.assertIn("full address:s:10.211.55.8:3391", profile)
+                    self.assertNotIn("password", profile.lower())
+                    self.assertIn("redirectclipboard:i:0", profile)
+                    self.assertEqual("remoteapplicationmode:i:1" in profile, mode == "remoteapp")
+                    self.assertEqual("remoteapplicationprogram:s:||editor" in profile, mode == "remoteapp")
+
+    # oracle: mutant a conflicting launch replaces a running app-only listener with desktop sharing.
+    def test_desktop_rejects_publications_before_vm_access(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tool = Path(directory) / "prlctl"
+            tool.write_text("#!/bin/sh\necho 'unexpected VM access' >&2\nexit 1\n")
+            tool.chmod(0o755)
+            result = subprocess.run(
+                ["/bin/bash", str(SCRIPT), "start"],
+                env={**os.environ, "PATH": directory + os.pathsep + os.environ["PATH"],
+                     "IRONRDP_MODE": "desktop", "IRONRDP_PUBLISH": "editor=com.apple.TextEdit"},
+                capture_output=True, text=True, timeout=10,
+            )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("unexpected VM access", result.stderr)
+        self.assertIn("IRONRDP_PUBLISH", result.stderr)
 
 
 @unittest.skipUnless(sys.platform == "darwin", "the development VM tooling runs on macOS")

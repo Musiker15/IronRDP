@@ -12,10 +12,13 @@ pub(crate) const TEST_PATTERN_ALIAS: &str = "test-pattern";
 
 pub(crate) const HELP: &str = "\
 USAGE:
-  ironrdp-macos-server --cert <PEM> --key <PEM> [--bind <ADDR>] [--credentials-file <PATH>]
-                       [--publish <ALIAS>=<BUNDLE ID>]... [--publish-test-pattern]
+  ironrdp-macos-server --cert <PEM> --key <PEM> [--bind <ADDR>] [--credentials-file <PATH>] [--clipboard-text]
+                       (--desktop [--native-pixels] [--show-cursor] | [--publish <ALIAS>=<BUNDLE ID>]... [--publish-test-pattern])
   ironrdp-macos-server --check-permissions
 
+Publish at least one alias or use --desktop to share and control the entire main display.
+Use --native-pixels for backing pixels instead of points and --show-cursor to capture the Mac pointer.
+--clipboard-text shares plain text with the entire logged-in session, including unpublished apps.
 Without --credentials-file, credentials come from the IRONRDP_MACOS_USERNAME and IRONRDP_MACOS_PASSWORD environment
 variables. A credentials file holds the username and password on its first two lines and must be private to its owner.
 The listener defaults to 127.0.0.1:3389.
@@ -34,18 +37,29 @@ pub(crate) enum Action {
     Serve(Config),
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct DesktopOptions {
+    pub(crate) native_pixels: bool,
+    pub(crate) show_cursor: bool,
+}
+
 pub(crate) struct Config {
     pub(crate) bind: SocketAddr,
     pub(crate) cert: PathBuf,
     pub(crate) key: PathBuf,
     pub(crate) username: String,
     pub(crate) password: String,
+    pub(crate) desktop: Option<DesktopOptions>,
+    pub(crate) clipboard_text: bool,
     /// Keyed by lowercase alias.
     pub(crate) publications: BTreeMap<String, Publication>,
 }
 
 pub(crate) fn parse() -> anyhow::Result<Action> {
-    let mut args = pico_args::Arguments::from_env();
+    parse_args(pico_args::Arguments::from_env())
+}
+
+fn parse_args(mut args: pico_args::Arguments) -> anyhow::Result<Action> {
     if args.contains(["-h", "--help"]) {
         return Ok(Action::Help);
     }
@@ -59,6 +73,15 @@ pub(crate) fn parse() -> anyhow::Result<Action> {
     let cert: PathBuf = args.value_from_str("--cert").context("--cert is required")?;
     let key: PathBuf = args.value_from_str("--key").context("--key is required")?;
 
+    let desktop = args.contains("--desktop");
+    let clipboard_text = args.contains("--clipboard-text");
+    let options = DesktopOptions {
+        native_pixels: args.contains("--native-pixels"),
+        show_cursor: args.contains("--show-cursor"),
+    };
+    if !desktop && (options.native_pixels || options.show_cursor) {
+        bail!("--native-pixels and --show-cursor require --desktop");
+    }
     let mut publications = BTreeMap::new();
     if args.contains("--publish-test-pattern") {
         publications.insert(TEST_PATTERN_ALIAS.to_owned(), Publication::TestPattern);
@@ -78,8 +101,11 @@ pub(crate) fn parse() -> anyhow::Result<Action> {
             bail!("alias `{alias}` is published twice");
         }
     }
-    if publications.is_empty() {
-        bail!("publish at least one application");
+    if desktop && !publications.is_empty() {
+        bail!("--desktop cannot be combined with application publications");
+    }
+    if !desktop && publications.is_empty() {
+        bail!("publish at least one application or specify --desktop");
     }
 
     let (username, password) = match args.opt_value_from_str::<_, PathBuf>("--credentials-file")? {
@@ -104,6 +130,8 @@ pub(crate) fn parse() -> anyhow::Result<Action> {
         key,
         username,
         password,
+        desktop: desktop.then_some(options),
+        clipboard_text,
         publications,
     }))
 }
@@ -121,4 +149,30 @@ fn read_credentials(path: &std::path::Path) -> anyhow::Result<(String, String)> 
     let username = lines.next().unwrap_or_default().to_owned();
     let password = lines.next().unwrap_or_default().to_owned();
     Ok((username, password))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // oracle: mutant an empty publication list or a mixed command silently shares the desktop
+    #[test]
+    fn desktop_requires_explicit_exclusive_selection() {
+        let reject = |options: &[&str]| {
+            let args = ["--cert", "cert.pem", "--key", "key.pem"]
+                .into_iter()
+                .chain(options.iter().copied())
+                .map(Into::into)
+                .collect();
+            let Err(error) = parse_args(pico_args::Arguments::from_vec(args)) else {
+                panic!("accepted ambiguous selection: {options:?}");
+            };
+            assert!(error.to_string().contains("--desktop"), "{options:?}: {error}");
+        };
+        reject(&[]);
+        reject(&["--desktop", "--publish-test-pattern"]);
+        reject(&["--publish", "editor=com.apple.TextEdit", "--desktop"]);
+        reject(&["--publish-test-pattern", "--native-pixels"]);
+        reject(&["--publish-test-pattern", "--show-cursor"]);
+    }
 }

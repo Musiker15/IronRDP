@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Builds the macOS RemoteApp server on this Mac and runs it in a Parallels macOS guest.
+# Builds the macOS RDP server on this Mac and runs it in a Parallels macOS guest.
 #
-# Usage: parallels-vm.sh <package|deploy|start|stop|status|logs|permissions|run> [VM NAME]
+# Usage: parallels-vm.sh <package|deploy|start|stop|status|logs|permissions|profile|run> [VM NAME]
 #
 # Files go over `prlctl exec` standard input, so the guest needs neither shared folders nor SSH.
 # The server runs as the guest's console user in its logged-in session, launched through LaunchServices so that macOS
@@ -11,6 +11,11 @@
 #
 # Environment:
 #   IRONRDP_VM               Parallels VM name (default: macOS)
+#   IRONRDP_MODE             remoteapp (default) or desktop (shares and controls the entire main display)
+#   IRONRDP_ALIAS            published alias for the RemoteApp profile (default: textedit)
+#   IRONRDP_NATIVE_PIXELS    1 for desktop backing pixels (default: 0)
+#   IRONRDP_SHOW_CURSOR      1 for a captured desktop cursor (default: 0)
+#   IRONRDP_CLIPBOARD_TEXT   1 to share text with the console pasteboard (default: 0)
 #   IRONRDP_PUBLISH          space-separated ALIAS=BUNDLE_ID publications (default: textedit=com.apple.TextEdit)
 #   IRONRDP_PORT             listener port in the guest (default: 3389)
 #   CARGO_PROFILE            cargo profile (default: dev)
@@ -20,7 +25,6 @@ set -euo pipefail
 
 command=${1:-}
 VM=${2:-${IRONRDP_VM:-macOS}}
-PUBLISH=${IRONRDP_PUBLISH:-textedit=com.apple.TextEdit}
 PORT=${IRONRDP_PORT:-3389}
 PROFILE=${CARGO_PROFILE:-dev}
 
@@ -235,13 +239,57 @@ chmod 600 \"\$dir/credentials\" \"\$dir/tls/key.pem\"
 '"
 }
 
+select_mode() {
+    local publication pixels=${IRONRDP_NATIVE_PIXELS:-0} cursor=${IRONRDP_SHOW_CURSOR:-0}
+    [[ "$PORT" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$PORT" -le 65535 ] || fail "invalid IRONRDP_PORT"
+    [[ "$pixels$cursor" =~ ^[01][01]$ ]] || fail "IRONRDP_NATIVE_PIXELS and IRONRDP_SHOW_CURSOR must be 0 or 1"
+    case "${IRONRDP_MODE:-remoteapp}" in
+        remoteapp)
+            [ "$pixels$cursor" = 00 ] || fail "IRONRDP_NATIVE_PIXELS and IRONRDP_SHOW_CURSOR require desktop mode"
+            mode_args=--publish-test-pattern
+            ready='Serving RemoteApp'
+            for publication in ${IRONRDP_PUBLISH:-textedit=com.apple.TextEdit}; do
+                [[ "$publication" =~ ^[a-zA-Z0-9_.-]+=[a-zA-Z0-9_.-]+$ ]] || fail "invalid IRONRDP_PUBLISH entry"
+                mode_args="$mode_args --publish $publication"
+            done
+            ;;
+        desktop)
+            [ -z "${IRONRDP_PUBLISH:-}" ] || fail "unset IRONRDP_PUBLISH for desktop mode"
+            mode_args=--desktop
+            [ "$pixels" = 0 ] || mode_args="$mode_args --native-pixels"
+            [ "$cursor" = 0 ] || mode_args="$mode_args --show-cursor"
+            ready='Serving desktop'
+            ;;
+        *) fail "IRONRDP_MODE must be remoteapp or desktop" ;;
+    esac
+    case "${IRONRDP_CLIPBOARD_TEXT:-0}" in
+        0) ;;
+        1) mode_args="$mode_args --clipboard-text" ;;
+        *) fail "IRONRDP_CLIPBOARD_TEXT must be 0 or 1" ;;
+    esac
+}
+
+profile() {
+    local ip alias=${IRONRDP_ALIAS:-textedit}
+    ip=$(guest_ip)
+    [[ "$ip" =~ ^10\.211\.55\.[0-9]{1,3}$ ]] || fail "invalid guest address"
+    if [ "${IRONRDP_MODE:-remoteapp}" = remoteapp ]; then
+        [[ "$alias" =~ ^[a-zA-Z0-9_.-]+$ ]] || fail "invalid IRONRDP_ALIAS"
+    fi
+    printf '%s\r\n' "full address:s:$ip:$PORT" 'username:s:ironrdp' 'enablecredsspsupport:i:1' \
+        "redirectclipboard:i:${IRONRDP_CLIPBOARD_TEXT:-0}" 'redirectprinters:i:0' 'redirectsmartcards:i:0' 'drivestoredirect:s:' 'audiomode:i:2'
+    if [ "${IRONRDP_MODE:-remoteapp}" = remoteapp ]; then
+        printf '%s\r\n' 'remoteapplicationmode:i:1' "remoteapplicationprogram:s:||$alias" \
+            "remoteapplicationname:s:$alias" 'alternate shell:s:rdpinit.exe'
+    else
+        printf '%s\r\n' 'remoteapplicationmode:i:0'
+    fi
+}
+
 start_server() {
-    local ip publish_args=""
+    local ip
     ip=$(guest_ip)
     [ -n "$ip" ] || fail "the guest has no Parallels shared-network address"
-    for publication in $PUBLISH; do
-        publish_args="$publish_args --publish $publication"
-    done
     local script attempt
     # A retry stops only the managed app bundle's process, never another installation with the same name.
     script=$(
@@ -251,12 +299,12 @@ stop_owned_server
 : > "\$dir/server.log"
 /usr/bin/open -n -g --env "IRONRDP_LOG=${IRONRDP_LOG:-info}" --stdout "\$dir/server.log" --stderr "\$dir/server.log" "\$dir/$app_name" --args \
     --bind $ip:$PORT --cert "\$dir/tls/cert.pem" --key "\$dir/tls/key.pem" --credentials-file "\$dir/credentials" \
-    --publish-test-pattern $publish_args
+    $mode_args
 for _ in \$(seq 1 40); do
     pid=\$(owned_server_pid)
-    if [ -n "\$pid" ] && grep -q 'Serving RemoteApp' "\$dir/server.log"; then
+    if [ -n "\$pid" ] && grep -q '$ready' "\$dir/server.log"; then
         printf '%s\n' "\$pid" > "\$dir/server.pid"
-        echo "listening on $ip:$PORT"
+        echo "$ready on $ip:$PORT"
         exit 0
     fi
     if grep -qi 'error' "\$dir/server.log"; then
@@ -309,17 +357,19 @@ GUEST
 case "$command" in
     package) package ;;
     deploy) deploy ;;
-    start) start_server ;;
+    start) select_mode; start_server ;;
     stop) stop_server ;;
     status) status ;;
     logs) echo 'cat "$HOME/'"$guest_dir"'/server.log"' | as_guest_user ;;
     permissions) permissions ;;
+    profile) select_mode; profile ;;
     run)
+        select_mode
         deploy
         start_server
         ;;
     *)
-        sed -n '2,16p' "$0"
+        sed -n '2,22p' "$0"
         exit 2
         ;;
 esac

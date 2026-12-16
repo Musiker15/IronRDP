@@ -1,18 +1,49 @@
-# macOS RemoteApp Server
+# macOS RDP Server
 
-Experimental RDP server that publishes individual macOS applications as RemoteApp windows.
+This experimental server publishes individual macOS applications over RemoteApp or shares the whole main display with `--desktop`.
+The operator chooses one mode at startup.
+Clients cannot switch modes or fall back to desktop sharing.
 
 It requires macOS 14.2 or later, runs as the logged-in console user, and serves one client at a time.
 The server refuses to run as root and disconnects if Quartz can no longer confirm that the server user owns the active console.
 These checks do not detect screen lock.
-Each published window reaches the client as a RAIL window ([MS-RDPERP]) presented from its own graphics pipeline surface ([MS-RDPEGFX]); the server never sends a desktop image.
+It uses public macOS APIs only: ScreenCaptureKit for capture, Accessibility for window control, and Quartz events for input.
+
+The listener defaults to `127.0.0.1:3389`.
+Set `--bind` to a trusted interface only when clients need network access.
+Both modes require a TLS identity and check one configured username and password, not macOS accounts or groups.
+The credentials file holds the username and password on its first two lines and must have mode `0600`.
+Without `--credentials-file`, set `IRONRDP_MACOS_USERNAME` and `IRONRDP_MACOS_PASSWORD`.
+
+## Sharing the desktop
+
+**Anyone with the configured credentials can see the main display and control the logged-in session, including unrelated applications.**
+Do not combine `--desktop` with either publication option.
+
+```sh
+ironrdp-macos-server --cert cert.pem --key key.pem --credentials-file credentials --desktop
+```
+
+Connect with a standard desktop RDP session, without RemoteApp options.
+The server sends bitmap updates in logical display points, including the menu bar and Dock.
+Add `--native-pixels` for Retina backing pixels or `--show-cursor` to capture the Mac pointer and ask the client to hide its own.
+Both options require `--desktop`.
+The server maps pointer input back to logical points and accepts frames up to 8192 pixels on each axis.
+
+Desktop sharing requires all [permissions](#permissions) at startup.
+When the resolution changes on the same display, the server renegotiates the size and suspends input until it captures a fresh frame.
+Reconnect if the client does not support resizing or if the point mapping changes without a frame size change.
+Capture failure, permission loss or a change of main display ends the connection.
+Restart the server to share a different display.
+
+## Publishing applications
+
+In RemoteApp mode, each published window reaches the client as a RAIL window ([MS-RDPERP]) presented from its own graphics pipeline surface ([MS-RDPEGFX]).
+The server never sends a desktop image in this mode.
 Clients must negotiate Enhanced RemoteApp (HIDEF), extended Window List support, and the graphics pipeline.
 Once the display starts, the client has 30 seconds to send RAIL client information and complete graphics negotiation.
 After desktop synchronization, the server disconnects if the graphics channel closes, a write stalls for five seconds, or the frame limit blocks updates for five seconds.
 Clients can suspend frame acknowledgements explicitly without stopping updates or accumulating unwritten frames.
-It uses public macOS APIs only: ScreenCaptureKit for window pixels, Accessibility for window control, and Quartz events for input.
-
-## Publishing applications
 
 A client can launch only the aliases the server publishes; any other program is refused with `RAIL_EXEC_E_NOT_IN_ALLOWLIST`.
 
@@ -21,15 +52,10 @@ ironrdp-macos-server --cert cert.pem --key key.pem \
     --credentials-file credentials --publish textedit=com.apple.TextEdit
 ```
 
-The listener defaults to `127.0.0.1:3389`.
-Set `--bind` to a trusted interface only when clients need network access.
-
 `--publish ALIAS=BUNDLE_ID` may repeat.
 `--publish-test-pattern` adds the `test-pattern` alias, a synthetic window drawn by the server that needs no macOS privacy permission and shows the clicks and key presses it receives.
-The server checks one configured username and password; it does not consult macOS accounts or groups.
-The credentials file holds the username and password on its first two lines and must have mode `0600`.
-Without `--credentials-file`, set `IRONRDP_MACOS_USERNAME` and `IRONRDP_MACOS_PASSWORD`.
-Launch arguments, a working directory, and Execute flags are refused.
+Launch arguments and the working directory must be empty.
+The server accepts only the two Execute flags that expand those empty fields.
 If a RAIL reply fails or its write stalls for five seconds, the server disconnects without retrying the launch.
 Check the windows after reconnecting before launching the application again.
 
@@ -41,34 +67,73 @@ Clients can request a published window's bundle identifier to group windows from
 The server sends 16×16 and 32×32 application icons for document windows when available, unless the client suppresses icon orders.
 Maximize fits a resizable window to the main display's work area without switching Spaces.
 Restore returns it to its previous bounds, even after reconnecting to the same server process.
+While you drag or resize, the server tracks window geometry separately from screenshots.
+Clients that support scaled graphics show a stretched preview during resizing until the new image is ready.
+The preview stops at the nearest edge of the Mac work area, even on a larger client desktop.
+On release, the server moves the document window just far enough to fit and shrinks it only if it exceeds the work area.
+The server continues to process input while macOS captures window images and refreshes them more often during interaction.
+Double-clicks and triple-clicks use the Mac's double-click interval.
 When the last published window closes, the server disconnects the client after 20 seconds; it never logs the user out.
 Opening another window cancels the countdown, and a new connection starts without one.
 
 ## Permissions
 
-Capturing real application windows needs Screen Recording, window control and pointer hit-testing need Accessibility, and input injection needs event-posting permission.
+Capture needs Screen Recording, window control and pointer hit-testing need Accessibility, and input injection needs event-posting permission.
 Grant these permissions to the server app bundle under System Settings > Privacy & Security.
 `--check-permissions` prints the current state as JSON.
-Without Screen Recording, launching a real application fails with `E_ACCESSDENIED` rather than presenting an empty window.
+If ScreenCaptureKit drops a callback, the server discards the incomplete batch and retries once within the original five-second deadline.
+In RemoteApp mode, launching a real application without Screen Recording fails with `E_ACCESSDENIED` rather than presenting an empty window.
 The server disconnects if ScreenCaptureKit discovery fails, a capture batch times out, or a visible window produces no image for five seconds.
+
+## Sharing clipboard text
+
+Clipboard sharing is off by default.
+Enable `--clipboard-text` and the client's clipboard redirection to exchange plain Unicode text in either mode.
+**The Mac pasteboard belongs to the entire login, including unpublished apps.**
+The client can replace its contents on connection and read text copied on the Mac after the clipboard channel starts.
+In a VM, Parallels clipboard sharing can extend that access to the host.
+
+The server transfers only `CF_UNICODETEXT`, not files or images.
+It rejects text larger than 1 MiB including the UTF-16 terminator.
+With this option enabled, an incoming static-channel message over 8 MiB ends the session to bound reassembly memory.
 
 ## Current limits
 
-The server uses the main display and interprets mouse coordinates in display points; Retina scaling and multiple monitors are not supported.
-An obscured window can still appear in full on the client.
+Only the main display is supported.
+RemoteApp always uses logical points.
+RemoteApp sends the Mac cursor shape and hotspot separately from window pixels, scaled to fit 32 by 32 pixels.
+The client uses its default pointer if it lacks 32-bit pointer support, macOS supplies no shape, or the server cannot confirm the pointer is over a published app.
+In RemoteApp mode, an obscured window can still appear in full on the client.
 The server drops clicks and scrolling when Accessibility cannot confirm the published process at the pointer.
 Move the window clear of the obstruction before retrying.
 On disconnect, the server releases held physical keys, Unicode input, and mouse buttons only while it still owns the console.
 If the input queue cannot accept a release, the server disconnects the client to trigger that cleanup.
 These checks do not isolate the shared desktop: focus and stacking can change between a check and the Quartz event.
 Scancode input maps physical key positions rather than translating through the active keyboard layout.
-The macOS menu bar is not mirrored.
+RemoteApp does not mirror the macOS menu bar.
 In the test VM, Control-F2 focused the menu bar, Right twice selected TextEdit's File menu, and Down opened it as a RemoteApp window.
 RDP Unicode input is supported, but input methods and keyboard-layout compatibility have not been validated.
 RAIL window actions require a unique Accessibility match in both directions.
 When visible documents share the same bounds, the server uses their titles to identify a sheet's owner only if all titles are available and exactly one matches.
 The server uses the minimized state to distinguish otherwise identical windows and refuses ambiguous actions.
-Clipboard redirection, cursor shapes, audio, and drive redirection are not implemented.
+Audio and drive redirection are not implemented.
+
+## Starting at login
+
+To generate a loopback-only LaunchAgent, put the signed `IronRDPMacServer.app`, `credentials`, `tls/cert.pem` and `tls/key.pem` in one directory owned by the console user.
+Set the credentials and private key to mode `0600` and grant the app its [permissions](#permissions) before enabling login startup.
+Run the generator as that user on the target Mac:
+
+```sh
+python3 server/macos/packaging/launch-agent.py "$HOME/ironrdp-macos-server" \
+    --publish textedit=com.apple.TextEdit > com.devolutions.ironrdp.macos-server.plist
+plutil -lint com.devolutions.ironrdp.macos-server.plist
+```
+
+Repeat `--publish` for other aliases or replace the publications with `--desktop` to share the entire display at login.
+The generator prints a plist with absolute paths, not credentials, and installs nothing.
+Review it before placing it in `~/Library/LaunchAgents/` for the next graphical login.
+Remove the plist to prevent future launches.
 
 ## Development VM
 
@@ -82,6 +147,12 @@ server/macos/scripts/parallels-vm.sh logs
 server/macos/scripts/parallels-vm.sh permissions
 server/macos/scripts/parallels-vm.sh stop
 ```
+
+The default is RemoteApp with TextEdit and the test pattern.
+To share the whole VM desktop instead, unset `IRONRDP_PUBLISH` and run `IRONRDP_MODE=desktop server/macos/scripts/parallels-vm.sh run`.
+Use `start` instead of `run` to switch modes without rebuilding the deployed binary.
+Set `IRONRDP_NATIVE_PIXELS=1` or `IRONRDP_SHOW_CURSOR=1` for the corresponding desktop option.
+Set `IRONRDP_CLIPBOARD_TEXT=1` only if you intend to share the [console pasteboard](#sharing-clipboard-text).
 
 Files reach the guest over `prlctl exec`, so the guest needs neither shared folders nor SSH.
 The script signs each build with a stable local certificate, preserving privacy permissions across redeployments.
@@ -99,6 +170,16 @@ cargo fmt --all -- --check
 python3 server/macos/scripts/test_parallels_vm.py
 ```
 
+To check clipboard transfers, reconnects and desktop resizing without changing the VM, run the loopback test from a graphical macOS login with `openssl` on `PATH`:
+
+```sh
+cargo build --locked -p ironrdp-agent
+cargo test --locked -p ironrdp-macos-server agent_loopback -- --ignored
+```
+
+The test uses a private agent socket, temporary TLS identity, disposable pasteboard and synthetic display.
+It records pointer events instead of posting them to the Mac.
+
 Connect with `ironrdp-agent` through a dedicated endpoint, pinning the generated certificate by its SHA-256 fingerprint.
 The example reads the generated password from the private credentials file:
 
@@ -115,7 +196,31 @@ ironrdp-agent connect --endpoint macos-vm --server "$GUEST_IP:3389" --username i
 unset RDP_PASSWORD
 ```
 
-Only `ironrdp-agent` with RemoteApp and EGFX enabled has been exercised; Windows App, `mstsc`, and FreeRDP remain unvalidated.
+For desktop mode, omit all three `--prop` options.
+To generate password-free connection files for the current VM address:
+
+```sh
+IRONRDP_ALIAS=textedit server/macos/scripts/parallels-vm.sh profile > target/macos-server-dev/remoteapp.rdp
+IRONRDP_MODE=desktop server/macos/scripts/parallels-vm.sh profile > target/macos-server-dev/desktop.rdp
+```
+
+Set the same clipboard option when generating the profile as when launching the listener.
+The files do not change certificate trust.
+With `ironrdp-agent connect --rdp-file`, add `--prop ironrdp_egfx:i:1` for RemoteApp.
+On Windows 11, open `remoteapp.rdp` with Remote Desktop Connection (`mstsc.exe`) to launch TextEdit.
+The server accepts one client at a time, so disconnect `ironrdp-agent` first.
+Both modes work with `ironrdp-agent`.
+Desktop mode with `mstsc` and authenticated sessions with Windows App and FreeRDP remain unverified.
+
+To check a running listener, disconnect the dedicated daemon's session after pinning the certificate and run:
+
+```sh
+python3 server/macos/scripts/check-vm.py remoteapp --endpoint macos-vm
+```
+
+Use `desktop` instead for a desktop listener.
+The check verifies server rejection of the opposite mode and two fresh connections.
+It leaves the daemon disconnected and uses only the synthetic test window in RemoteApp mode.
 
 [MS-RDPERP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdperp
 [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx

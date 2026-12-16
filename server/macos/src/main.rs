@@ -1,9 +1,13 @@
-//! RemoteApp server publishing applications from the logged-in macOS desktop.
+//! RDP server sharing individual applications or the logged-in macOS desktop.
 
+#[cfg(target_os = "macos")]
+mod clipboard;
 #[cfg(target_os = "macos")]
 mod config;
 #[cfg(target_os = "macos")]
 mod controller;
+#[cfg(target_os = "macos")]
+mod desktop;
 #[cfg(target_os = "macos")]
 mod keymap;
 #[cfg(target_os = "macos")]

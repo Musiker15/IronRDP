@@ -24,6 +24,7 @@ use tracing::{info, warn};
 
 use crate::config::{self, Action, Config, HELP};
 use crate::controller::{ConnectionEnd, Controller, ControllerEvent, current_generation};
+use crate::desktop::Desktop;
 use crate::native::{self, Permissions};
 use crate::rail::RailFactory;
 
@@ -87,6 +88,12 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     );
     let permissions = Permissions::query();
     info!(?permissions, "macOS privacy permissions");
+    if config.desktop.is_some() {
+        anyhow::ensure!(
+            permissions.screen_capture && permissions.control_allowed(),
+            "desktop sharing requires Screen Recording, Accessibility and event posting permissions"
+        );
+    }
     if !permissions.screen_capture {
         warn!("Screen Recording is not granted; native applications cannot be published");
     }
@@ -104,31 +111,45 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     let bind = config.bind;
     let config = Arc::new(config);
 
-    let (tx, rx) = mpsc::channel(CONTROLLER_QUEUE);
-    let (end, ended) = watch::channel(None);
-    let controller = Controller::new(Arc::clone(&config), tx.clone(), native::console_active);
-    let graphics = Gfx(tx.clone(), controller.gfx_handler.clone());
     let local = tokio::task::LocalSet::new();
-    local.spawn_local(controller.run(rx, ended));
-
-    let (width, height) = native::main_display_size();
-    let mut server = RdpServer::builder()
+    let builder = RdpServer::builder()
         .with_addr(bind)
-        .with_hybrid(acceptor, identity.pub_key)
-        .with_input_handler(Input(tx.clone(), end.clone()))
-        .with_display_handler(Display {
-            tx: tx.clone(),
-            size: DesktopSize { width, height },
-        })
-        .with_remote_app(Some(remote_app_capabilities()))
-        .with_static_channel_factory(Box::new(RailFactory { controller: tx.clone() }))
-        .with_gfx_factory(Some(Box::new(graphics)))
-        .with_connection_handler(Some(Box::new(Connections(end))))
-        .with_connection_policy(ConnectionPolicy::Reject)
-        .build();
+        .with_hybrid(acceptor, identity.pub_key);
+    let builder = if let Some(options) = config.desktop {
+        let mut desktop = Desktop::new(options)?;
+        info!(%bind, size = ?desktop.size().await, cursor = options.show_cursor, "Serving desktop");
+        builder
+            .with_input_handler(desktop.clone())
+            .with_display_handler(desktop.clone())
+            .with_connection_handler(Some(Box::new(desktop)))
+    } else {
+        let (width, height) = native::main_display_size();
+        let size = DesktopSize { width, height };
+        let (tx, rx) = mpsc::channel(CONTROLLER_QUEUE);
+        let (end, ended) = watch::channel(None);
+        let controller = Controller::new(Arc::clone(&config), tx.clone(), native::console_active);
+        let graphics = Gfx(tx.clone(), controller.gfx_handler.clone());
+        local.spawn_local(controller.run(rx, ended));
+        info!(%bind, width, height, aliases = ?config.publications.keys().collect::<Vec<_>>(), "Serving RemoteApp");
+        builder
+            .with_input_handler(Input(tx.clone(), end.clone()))
+            .with_display_handler(Display { tx: tx.clone(), size })
+            .with_remote_app(Some(remote_app_capabilities()))
+            .with_static_channel_factory(Box::new(RailFactory { controller: tx }))
+            .with_gfx_factory(Some(Box::new(graphics)))
+            .with_connection_handler(Some(Box::new(Connections(end))))
+    };
+    let builder = if config.clipboard_text {
+        info!("Sharing plain text with the console user's clipboard");
+        builder
+            .with_max_static_channel_message_size(crate::clipboard::MAX_MESSAGE_SIZE)
+            .with_cliprdr_factory(Some(Box::new(crate::clipboard::Factory::default())))
+    } else {
+        builder
+    };
+    let mut server = builder.with_connection_policy(ConnectionPolicy::Reject).build();
     server.set_credentials(Some(credentials));
 
-    info!(%bind, width, height, aliases = ?config.publications.keys().collect::<Vec<_>>(), "Serving RemoteApp");
     // Tokio has no AppKit event loop to drain temporary objects from window and application lookups.
     // Limit the pool to one poll so it never spans a suspension.
     let mut running = core::pin::pin!(local.run_until(server.run()));
@@ -144,8 +165,10 @@ fn remote_app_capabilities() -> RemoteAppCapabilities {
         },
         window_list: WindowList {
             support_level: WindowSupportLevel::SupportedEx,
-            num_icon_caches: 0,
-            num_icon_cache_entries: 0,
+            // UNTESTED: mstsc rejects even uncached icons with zero cache capacity.
+            // Check a native app with both icon sizes in mstsc when changing these limits.
+            num_icon_caches: 3,
+            num_icon_cache_entries: 12,
         },
     }
 }
@@ -160,7 +183,7 @@ impl Input {
         if let Err(error) = self.0.try_send(event) {
             match error.into_inner() {
                 ControllerEvent::Keyboard(KeyboardEvent::Released { .. } | KeyboardEvent::UnicodeReleased(_))
-                | ControllerEvent::Mouse(MouseEvent::Button { pressed: false, .. }) => {
+                | ControllerEvent::Mouse(MouseEvent::Button { pressed: false, .. }, _) => {
                     warn!("Controller missed an input release; disconnecting the client");
                     self.1
                         .send_replace(Some(ConnectionEnd::LostRelease(current_generation())));
@@ -177,7 +200,7 @@ impl RdpServerInputHandler for Input {
     }
 
     fn mouse(&mut self, event: MouseEvent) {
-        self.send(ControllerEvent::Mouse(event));
+        self.send(ControllerEvent::Mouse(event, tokio::time::Instant::now()));
     }
 }
 
@@ -202,25 +225,34 @@ impl RdpServerDisplay for Display {
                 )),
             ));
         };
+        let (pointer, updates) = watch::channel(None);
         self.tx
             .send(ControllerEvent::Graphics {
                 generation: current_generation(),
                 handle,
+                pointer: (ctx.pointer_cache_size != 0).then_some(pointer),
                 deadline: tokio::time::Instant::now() + CHANNEL_STARTUP_TIMEOUT,
             })
             .await
             .map_err(|_| ServerError::reason("display", "controller stopped"))?;
-        Ok(Box::new(NoDesktopUpdates))
+        Ok(Box::new(PointerUpdates(updates)))
     }
 }
 
 /// RemoteApp windows arrive through graphics pipeline surfaces, never as desktop bitmaps.
-struct NoDesktopUpdates;
+struct PointerUpdates(watch::Receiver<Option<ironrdp_server::RGBAPointer>>);
 
 #[async_trait::async_trait]
-impl RdpServerDisplayUpdates for NoDesktopUpdates {
+impl RdpServerDisplayUpdates for PointerUpdates {
     async fn next_update(&mut self) -> ServerResult<Option<ironrdp_server::DisplayUpdate>> {
-        core::future::pending().await
+        if self.0.changed().await.is_err() {
+            // A client without a pointer cache still receives RemoteApp surfaces.
+            return core::future::pending().await;
+        }
+        Ok(Some(match self.0.borrow_and_update().clone() {
+            Some(shape) => ironrdp_server::DisplayUpdate::RGBAPointer(shape),
+            None => ironrdp_server::DisplayUpdate::DefaultPointer,
+        }))
     }
 }
 

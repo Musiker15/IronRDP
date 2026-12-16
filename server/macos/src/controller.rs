@@ -4,6 +4,7 @@
 //! applications that are still running.
 
 use core::cmp::Reverse;
+use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -24,7 +25,8 @@ use ironrdp_rail::{
     ClientStatusPdu, ExecutePdu, ExecuteResult, ExecuteResultPdu, GetApplicationIdResponsePdu, RailPdu, SystemCommand,
 };
 use ironrdp_server::{
-    GfxServerHandle, KeyboardEvent, MouseButton, MouseEvent, ServerEvent, WindowingOrders, WindowingOrdersStatus,
+    GfxServerHandle, KeyboardEvent, MouseButton, MouseEvent, RGBAPointer, ServerEvent, WindowingOrders,
+    WindowingOrdersStatus,
 };
 use ironrdp_svc::ChannelFlags;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
@@ -40,7 +42,8 @@ use crate::test_pattern::{self, TestPattern};
 /// Time after the last application window closes before the connection ends, as Windows RemoteApp does.
 const LAST_WINDOW_GRACE: Duration = Duration::from_secs(20);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
-/// Captures run on every n-th poll.
+const INTERACTIVE_INTERVAL: Duration = Duration::from_millis(16);
+/// Captures run on every n-th regular poll, independent of drag updates.
 const CAPTURE_EVERY: u32 = 2;
 /// Most bytes of window pixels in one graphics pipeline update, so a frame fits one uncompressed ZGFX segment.
 const MAX_REGION_BYTES: usize = 60 * 1024;
@@ -72,10 +75,11 @@ pub(crate) enum ControllerEvent {
     Graphics {
         generation: u64,
         handle: GfxServerHandle,
+        pointer: Option<watch::Sender<Option<RGBAPointer>>>,
         deadline: Instant,
     },
     Keyboard(KeyboardEvent),
-    Mouse(MouseEvent),
+    Mouse(MouseEvent, Instant),
     Launched {
         generation: u64,
         request: ExecutePdu,
@@ -107,7 +111,11 @@ struct RemoteWindow {
     rail_id: u32,
     owner: Option<u32>,
     native: NativeWindow,
+    /// The client stops at the work area even while the Mac is still tracking a drag beyond it.
+    displayed: Bounds,
     surface: Option<(u16, u32, u32)>,
+    /// Keep the scaled image mapped while the replacement surface fills in bounded batches.
+    preview: Option<u16>,
     /// Pixels last sent, for damage detection.
     sent: Vec<u8>,
     /// Whether each horizontal strip of `sent` reached the client.
@@ -116,6 +124,30 @@ struct RemoteWindow {
     missing_image_deadline: Option<Instant>,
     announced: Option<ShowState>,
     restore_bounds: Option<Bounds>,
+    /// Last window and work area checked outside a drag, so a fixed-size window is not moved every poll.
+    checked_placement: Option<(Bounds, Bounds)>,
+}
+
+impl RemoteWindow {
+    fn needs_capture(&self, input: &InputState) -> bool {
+        self.native.id != test_pattern::WINDOW_ID
+            && !self.native.minimized
+            && (self.preview.is_none() || input.pressed_buttons & Button::Left.bit() == 0)
+    }
+
+    fn preview_resize(&mut self, gfx: &GfxServerHandle, bounds: Bounds) {
+        let Some(surface) = self.preview.or_else(|| self.surface.map(|s| s.0)) else {
+            return;
+        };
+        let mapped = gfx
+            .lock()
+            .expect("graphics pipeline lock poisoned")
+            .map_surface_to_scaled_window(surface, u64::from(self.rail_id), bounds.width, bounds.height);
+        if mapped && self.preview.is_none() {
+            self.preview = Some(surface);
+            self.surface = None;
+        }
+    }
 }
 
 struct GraphicsWrite {
@@ -123,6 +155,8 @@ struct GraphicsWrite {
     deadline: Instant,
     written: oneshot::Receiver<()>,
 }
+
+type PendingCapture = Pin<Box<dyn Future<Output = anyhow::Result<Vec<Capture>>>>>;
 
 #[derive(Default)]
 struct PressedKeys {
@@ -166,6 +200,159 @@ impl PressedKeys {
     }
 }
 
+struct Click {
+    window: u32,
+    button: Button,
+    position: (u16, u16),
+    received: Instant,
+    count: u32,
+}
+
+impl Click {
+    fn near(&self, (x, y): (u16, u16)) -> bool {
+        self.position.0.abs_diff(x) <= 3 && self.position.1.abs_diff(y) <= 3
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct InputState {
+    pressed_buttons: u8,
+    click: Option<Click>,
+    pressed_keys: PressedKeys,
+    high_surrogates: [Option<u16>; 2],
+    pointer: (u16, u16),
+    reported_missing_input: bool,
+}
+
+impl Drop for InputState {
+    fn drop(&mut self) {
+        let mut flags = objc2_core_graphics::CGEventFlags::from_bits_retain(u64::MAX);
+        for release in mouse_button_release_events(self.pressed_buttons, self.pointer)
+            .into_iter()
+            .chain(self.pressed_keys.release_events())
+        {
+            if let Err(error) = native::post_input(release, &mut self.pressed_buttons, 1, Some(&mut flags)) {
+                warn!(%error, "Could not release held input");
+            }
+        }
+    }
+}
+
+impl InputState {
+    // Releases belong to the original press even when focus or the pointer has moved.
+    pub(crate) fn keyboard(&mut self, event: KeyboardEvent) -> Option<InputEvent> {
+        let input = match event {
+            KeyboardEvent::Pressed { extended1: true, .. } | KeyboardEvent::Released { extended1: true, .. } => {
+                debug!("Ignoring the E1 prefix of the unsupported Pause key");
+                return None;
+            }
+            KeyboardEvent::Pressed { code, extended, .. } | KeyboardEvent::Released { code, extended, .. } => {
+                let pressed = matches!(event, KeyboardEvent::Pressed { .. });
+                let Some(keycode) = mac_keycode(code, extended) else {
+                    debug!(code, extended, "Unmapped scancode");
+                    return None;
+                };
+                InputEvent::Key { keycode, pressed }
+            }
+            KeyboardEvent::UnicodePressed(unit) | KeyboardEvent::UnicodeReleased(unit) => {
+                let pressed = matches!(event, KeyboardEvent::UnicodePressed(_));
+                // Key-down and key-up each carry their own UTF-16 sequence.
+                let pending = &mut self.high_surrogates[usize::from(pressed)];
+                if (0xD800..0xDC00).contains(&unit) {
+                    *pending = Some(unit);
+                    return None;
+                }
+                let high = pending.take();
+                let (units, len) = if (0xDC00..0xE000).contains(&unit) {
+                    let Some(high) = high else {
+                        warn!("Dropping an unpaired low surrogate");
+                        return None;
+                    };
+                    ([high, unit], 2)
+                } else {
+                    ([unit, 0], 1)
+                };
+                InputEvent::Unicode { units, len, pressed }
+            }
+            KeyboardEvent::Synchronize(_) => return None,
+        };
+        if matches!(
+            input,
+            InputEvent::Key { pressed: false, .. } | InputEvent::Unicode { pressed: false, .. }
+        ) {
+            if self.pressed_keys.release_events().any(|release| release == input) {
+                self.post(input);
+            }
+            return None;
+        }
+        Some(input)
+    }
+
+    pub(crate) fn mouse(&mut self, event: MouseEvent) -> Option<InputEvent> {
+        let input = match event {
+            MouseEvent::Move { x, y } => {
+                self.pointer = (x, y);
+                InputEvent::Move {
+                    x: f64::from(x),
+                    y: f64::from(y),
+                }
+            }
+            MouseEvent::Button { x, y, button, pressed } => {
+                self.pointer = (x, y);
+                let button = match button {
+                    MouseButton::Left => Button::Left,
+                    MouseButton::Right => Button::Right,
+                    MouseButton::Middle => Button::Middle,
+                    _ => return None,
+                };
+                InputEvent::Button {
+                    x: f64::from(x),
+                    y: f64::from(y),
+                    button,
+                    pressed,
+                }
+            }
+            MouseEvent::VerticalScroll { value } => InputEvent::Scroll {
+                pointer: self.pointer,
+                vertical: i32::from(value),
+                horizontal: 0,
+            },
+            MouseEvent::HorizontalScroll { value } => InputEvent::Scroll {
+                pointer: self.pointer,
+                vertical: 0,
+                horizontal: i32::from(value),
+            },
+            _ => return None,
+        };
+        if let InputEvent::Button {
+            button, pressed: false, ..
+        } = input
+        {
+            if self.pressed_buttons & button.bit() != 0 {
+                self.post(input);
+            }
+            return None;
+        }
+        Some(input)
+    }
+
+    pub(crate) fn post(&mut self, input: InputEvent) {
+        let count = match (&self.click, input) {
+            (Some(click), InputEvent::Button { button, .. }) if click.button == button => click.count,
+            _ => 1,
+        };
+        if let Err(error) = native::post_input(input, &mut self.pressed_buttons, count, None) {
+            self.click = None;
+            if !self.reported_missing_input {
+                warn!(%error, "Input injection failed");
+                self.reported_missing_input = true;
+            }
+        } else {
+            self.pressed_keys.record(input);
+        }
+    }
+}
+
 pub(crate) struct Controller {
     config: Arc<Config>,
     console_active: fn() -> bool,
@@ -176,9 +363,11 @@ pub(crate) struct Controller {
     pending_executes: VecDeque<ExecutePdu>,
     pending_rail: VecDeque<(Instant, oneshot::Receiver<()>)>,
     gfx: Option<GfxServerHandle>,
+    pointer: Option<watch::Sender<Option<RGBAPointer>>>,
     pub(crate) gfx_handler: GfxHandler,
     graphics_permit: Arc<Semaphore>,
     pending_graphics: Option<GraphicsWrite>,
+    pending_capture: Option<PendingCapture>,
     frame_ack_deadline: Option<Instant>,
     next_capture: Option<u32>,
     startup_deadline: Option<Instant>,
@@ -195,11 +384,8 @@ pub(crate) struct Controller {
     desktop_hooked: bool,
     had_window: bool,
     grace_deadline: Option<Instant>,
-    pressed_buttons: u8,
-    pressed_keys: PressedKeys,
-    high_surrogates: [Option<u16>; 2],
-    pointer: (u16, u16),
-    reported_missing_input: bool,
+    input: InputState,
+    feedback_until: Instant,
     poll_count: u32,
     desktop_size: (u16, u16),
 }
@@ -216,9 +402,11 @@ impl Controller {
             pending_executes: VecDeque::new(),
             pending_rail: VecDeque::new(),
             gfx: None,
+            pointer: None,
             gfx_handler: GfxHandler::default(),
             graphics_permit: Arc::new(Semaphore::new(1)),
             pending_graphics: None,
+            pending_capture: None,
             frame_ack_deadline: None,
             next_capture: None,
             startup_deadline: None,
@@ -232,11 +420,8 @@ impl Controller {
             desktop_hooked: false,
             had_window: false,
             grace_deadline: None,
-            pressed_buttons: 0,
-            pressed_keys: PressedKeys::default(),
-            high_surrogates: [None; 2],
-            pointer: (0, 0),
-            reported_missing_input: false,
+            input: InputState::default(),
+            feedback_until: Instant::now(),
             poll_count: 0,
             desktop_size: native::main_display_size(),
         }
@@ -247,15 +432,47 @@ impl Controller {
         mut rx: mpsc::Receiver<ControllerEvent>,
         ended: watch::Receiver<Option<ConnectionEnd>>,
     ) {
-        let mut poll = tokio::time::interval(POLL_INTERVAL);
-        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        enum Work {
+            Event(ControllerEvent),
+            Poll { motion: bool },
+            Captured(anyhow::Result<Vec<Capture>>),
+        }
+
+        let mut next_regular = Instant::now();
+        let mut next_motion = next_regular;
         loop {
-            let event = tokio::select! {
+            let interactive = Instant::now() < self.feedback_until
+                || self.input.pressed_buttons & Button::Left.bit() != 0
+                || self
+                    .windows
+                    .values()
+                    .any(|w| w.preview.is_some() && !w.native.minimized);
+            // Independent timers can send two sizes within one display refresh and make mstsc jump back.
+            // Drain queued input before an extra poll, but keep regular polls running under sustained input.
+            let next = if interactive && rx.is_empty() {
+                next_motion
+            } else {
+                next_regular.max(next_motion)
+            };
+            // Keep dispatching input during ScreenCaptureKit discovery, without overlapping snapshots.
+            let capturing = self.pending_capture.is_some();
+            let work = tokio::select! {
                 event = rx.recv() => match event {
-                    Some(event) => Some(event),
+                    Some(event) => Work::Event(event),
                     None => return,
                 },
-                _ = poll.tick() => None,
+                result = async { self.pending_capture.as_mut().expect("capture in progress").await }, if capturing => {
+                    Work::Captured(result)
+                }
+                _ = tokio::time::sleep_until(next), if !capturing => {
+                    let now = Instant::now();
+                    let motion = now < next_regular;
+                    if !motion {
+                        next_regular = now + POLL_INTERVAL;
+                    }
+                    next_motion = now + INTERACTIVE_INTERVAL;
+                    Work::Poll { motion }
+                }
             };
             // Retire queued work before dispatch, even if the next client has already connected.
             let end = *ended.borrow();
@@ -268,7 +485,7 @@ impl Controller {
                 }
                 _ => {}
             }
-            if event.is_some() && self.gfx.is_some() && !self.check_console() {
+            if matches!(work, Work::Event(_)) && self.gfx.is_some() && !self.check_console() {
                 continue;
             }
             if self.desktop_hooked && !self.graphics_ready() {
@@ -276,9 +493,14 @@ impl Controller {
                 self.disconnect(ProtocolIndependentCode::ServerDeniedConnection);
                 continue;
             }
-            match event {
-                Some(event) => self.handle(event).await,
-                None => self.poll().await,
+            match work {
+                Work::Event(event) => self.handle(event).await,
+                Work::Poll { motion } => self.poll(motion).await,
+                Work::Captured(result) => {
+                    if self.pending_capture.take().is_some() {
+                        self.finish_capture(Instant::now(), result);
+                    }
+                }
             }
             // A desktop snapshot can release several queued launches at once.
             // Finish their replies before consuming another request, without retrying ambiguous launches.
@@ -304,6 +526,7 @@ impl Controller {
             ControllerEvent::Graphics {
                 generation,
                 handle,
+                pointer,
                 deadline,
             } => {
                 self.adopt(generation);
@@ -314,19 +537,28 @@ impl Controller {
                         .expect("graphics pipeline lock poisoned")
                         .set_output_dimensions(width, height);
                     self.gfx = Some(handle);
+                    self.pointer = pointer;
                     self.pending_graphics = None;
+                    self.pending_capture = None;
                     self.frame_ack_deadline = None;
                     self.next_capture = None;
                     self.startup_deadline = Some(deadline);
                     for window in self.windows.values_mut() {
                         window.surface = None;
+                        window.preview = None;
                         window.valid.clear();
                     }
                 }
             }
-            ControllerEvent::Keyboard(event) if self.desktop_hooked => self.on_keyboard(event),
-            ControllerEvent::Mouse(event) if self.desktop_hooked => self.on_mouse(event),
-            ControllerEvent::Keyboard(_) | ControllerEvent::Mouse(_) => {}
+            ControllerEvent::Keyboard(event) if self.desktop_hooked => {
+                self.on_keyboard(event);
+                self.feedback_until = Instant::now() + POLL_INTERVAL;
+            }
+            ControllerEvent::Mouse(event, received) if self.desktop_hooked => {
+                self.on_mouse(event, received);
+                self.feedback_until = Instant::now() + POLL_INTERVAL;
+            }
+            ControllerEvent::Keyboard(_) | ControllerEvent::Mouse(..) => {}
             ControllerEvent::Launched {
                 generation,
                 request,
@@ -363,22 +595,15 @@ impl Controller {
     }
 
     fn reset_connection(&mut self) {
-        let mut flags = objc2_core_graphics::CGEventFlags::from_bits_retain(u64::MAX);
-        for release in mouse_button_release_events(self.pressed_buttons, self.pointer)
-            .into_iter()
-            .chain(self.pressed_keys.release_events())
-        {
-            if let Err(error) = native::post_input(release, &mut self.pressed_buttons, Some(&mut flags)) {
-                warn!(%error, "Could not release held input");
-            }
-        }
-        self.pressed_buttons = 0;
-        self.pressed_keys = PressedKeys::default();
+        self.input = InputState::default();
+        self.feedback_until = Instant::now();
         self.client_status = None;
         self.pending_executes.clear();
         self.pending_rail.clear();
         self.gfx = None;
+        self.pointer = None;
         self.pending_graphics = None;
+        self.pending_capture = None;
         self.frame_ack_deadline = None;
         self.next_capture = None;
         self.startup_deadline = None;
@@ -387,15 +612,15 @@ impl Controller {
         self.grace_deadline = None;
         for window in self.windows.values_mut() {
             window.announced = None;
+            window.checked_placement = None;
             window.missing_image_deadline = None;
             window.surface = None;
+            window.preview = None;
             window.sent = Vec::new();
             window.valid.clear();
         }
         self.z_order.clear();
         self.active_window = MonitoredDesktop::NO_ACTIVE_WINDOW;
-        self.high_surrogates = [None; 2];
-        self.reported_missing_input = false;
     }
 
     async fn on_rail(&mut self, pdu: RailPdu) {
@@ -506,7 +731,7 @@ impl Controller {
                 WindowAction::Minimize => pattern.minimize(),
                 WindowAction::Close => {
                     self.test_pattern = None;
-                    self.poll().await;
+                    self.poll(false).await;
                     return;
                 }
                 WindowAction::Maximize => {
@@ -554,8 +779,14 @@ impl Controller {
             self.send_execute_result(&request, ExecuteResult::NotInAllowlist, 0);
             return;
         };
-        if !request.arguments.is_empty() || !request.working_directory.is_empty() || request.flags != 0 {
-            warn!(alias, "Rejecting launch arguments, working directory, or flags");
+        let expansion = ExecutePdu::EXPAND_WORKING_DIRECTORY | ExecutePdu::EXPAND_ARGUMENTS;
+        debug!(flags = request.flags, "Received application launch request");
+        if !request.arguments.is_empty() || !request.working_directory.is_empty() || request.flags & !expansion != 0 {
+            warn!(
+                alias,
+                flags = request.flags,
+                "Rejecting launch arguments, working directory, or flags"
+            );
             self.send_execute_result(&request, ExecuteResult::Fail, RAW_INVALID_ARGUMENT);
             return;
         }
@@ -671,115 +902,36 @@ impl Controller {
     }
 
     fn on_keyboard(&mut self, event: KeyboardEvent) {
-        let input = match event {
-            KeyboardEvent::Pressed { extended1: true, .. } | KeyboardEvent::Released { extended1: true, .. } => {
-                debug!("Ignoring the E1 prefix of the unsupported Pause key");
-                return;
-            }
-            KeyboardEvent::Pressed { code, extended, .. } | KeyboardEvent::Released { code, extended, .. } => {
-                let pressed = matches!(event, KeyboardEvent::Pressed { .. });
-                let Some(keycode) = mac_keycode(code, extended) else {
-                    debug!(code, extended, "Unmapped scancode");
-                    return;
-                };
-                InputEvent::Key { keycode, pressed }
-            }
-            KeyboardEvent::UnicodePressed(unit) | KeyboardEvent::UnicodeReleased(unit) => {
-                let pressed = matches!(event, KeyboardEvent::UnicodePressed(_));
-                // Key-down and key-up each carry their own UTF-16 sequence.
-                let pending = &mut self.high_surrogates[usize::from(pressed)];
-                if (0xD800..0xDC00).contains(&unit) {
-                    *pending = Some(unit);
-                    return;
-                }
-                let high = pending.take();
-                let (units, len) = if (0xDC00..0xE000).contains(&unit) {
-                    let Some(high) = high else {
-                        warn!("Dropping an unpaired low surrogate");
-                        return;
-                    };
-                    ([high, unit], 2)
-                } else {
-                    ([unit, 0], 1)
-                };
-                InputEvent::Unicode { units, len, pressed }
-            }
-            KeyboardEvent::Synchronize(_) => return,
-        };
-        if matches!(
-            input,
-            InputEvent::Key { pressed: false, .. } | InputEvent::Unicode { pressed: false, .. }
-        ) {
-            if self.pressed_keys.release_events().any(|release| release == input) {
-                self.post(input);
-            }
+        let Some(input) = self.input.keyboard(event) else {
             return;
-        }
-        if let Some(pattern) = self.test_pattern.as_mut() {
-            if pattern.is_focused() {
-                pattern.on_key(input);
-                return;
-            }
+        };
+        if let Some(pattern) = self.test_pattern.as_mut()
+            && pattern.is_focused()
+        {
+            pattern.on_key(input);
+            return;
         }
         if !self.apps.keys().any(|pid| native::is_active(*pid)) {
             debug!("Ignoring keyboard input without a focused published application");
             return;
         }
-        self.post(input);
+        self.input.post(input);
     }
 
-    fn on_mouse(&mut self, event: MouseEvent) {
-        let input = match event {
-            MouseEvent::Move { x, y } => {
-                self.pointer = (x, y);
-                InputEvent::Move {
-                    x: f64::from(x),
-                    y: f64::from(y),
-                }
-            }
-            MouseEvent::Button { x, y, button, pressed } => {
-                self.pointer = (x, y);
-                let button = match button {
-                    MouseButton::Left => Button::Left,
-                    MouseButton::Right => Button::Right,
-                    MouseButton::Middle => Button::Middle,
-                    _ => return,
-                };
-                InputEvent::Button {
-                    x: f64::from(x),
-                    y: f64::from(y),
-                    button,
-                    pressed,
-                }
-            }
-            MouseEvent::VerticalScroll { value } => InputEvent::Scroll {
-                pointer: self.pointer,
-                vertical: i32::from(value),
-                horizontal: 0,
-            },
-            MouseEvent::HorizontalScroll { value } => InputEvent::Scroll {
-                pointer: self.pointer,
-                vertical: 0,
-                horizontal: i32::from(value),
-            },
-            _ => return,
-        };
-        let (x, y) = self.pointer;
-        if let InputEvent::Button {
-            button, pressed: false, ..
-        } = input
-        {
-            // Release a posted press even if the pointer crossed a window boundary.
-            if self.pressed_buttons & button.bit() != 0 {
-                self.post(input);
-            }
+    fn on_mouse(&mut self, event: MouseEvent, received: Instant) {
+        let Some(input) = self.input.mouse(event) else {
             return;
-        }
+        };
+        let (x, y) = self.input.pointer;
+        let previous = match input {
+            InputEvent::Move { .. } if self.input.click.as_ref().is_some_and(|click| click.near((x, y))) => None,
+            _ => self.input.click.take(),
+        };
         let target = self
             .window_at(i32::from(x), i32::from(y))
-            .map(|w| (w.native.id, w.native.pid));
-        if let Some((test_pattern::WINDOW_ID, _)) = target
-            && !(self.pressed_buttons != 0 && matches!(input, InputEvent::Move { .. }))
+            .map(|w| (w.native.id, w.native.pid, w.rail_id));
+        if let Some((test_pattern::WINDOW_ID, _, _)) = target
+            && !(self.input.pressed_buttons != 0 && matches!(input, InputEvent::Move { .. }))
         {
             if let Some(pattern) = &mut self.test_pattern
                 && !pattern.minimized()
@@ -789,7 +941,7 @@ impl Controller {
             return;
         }
         if matches!(input, InputEvent::Button { .. } | InputEvent::Scroll { .. }) {
-            let Some((_, pid)) = target else {
+            let Some((_, pid, window)) = target else {
                 debug!(x, y, "Ignoring pointer input outside published windows");
                 return;
             };
@@ -804,13 +956,58 @@ impl Controller {
                 warn!(pid, %error, "Could not confirm the clicked application after activation");
                 return;
             }
-            if matches!(input, InputEvent::Button { .. })
-                && let Some(pattern) = &mut self.test_pattern
-            {
-                pattern.set_focused(false);
+            if let InputEvent::Button { button, .. } = input {
+                // Use receipt time, not dispatch time: a slow capture can queue two unrelated presses together.
+                let count = previous
+                    .filter(|last| {
+                        last.window == window
+                            && last.button == button
+                            && last.near((x, y))
+                            && received.duration_since(last.received).as_secs_f64()
+                                <= objc2_app_kit::NSEvent::doubleClickInterval()
+                    })
+                    .map_or(1, |last| last.count.saturating_add(1));
+                self.input.click = Some(Click {
+                    window,
+                    button,
+                    position: (x, y),
+                    received,
+                    count,
+                });
+                if let Some(pattern) = &mut self.test_pattern {
+                    pattern.set_focused(false);
+                }
             }
         }
-        self.post(input);
+        self.input.post(input);
+    }
+
+    fn update_pointer(&self, sample: impl FnOnce(i32, u16, u16) -> Option<RGBAPointer>) {
+        let Some(pointer) = &self.pointer else { return };
+        let (x, y) = self.input.pointer;
+        let shape = self
+            .window_at(i32::from(x), i32::from(y))
+            .filter(|window| window.native.id != test_pattern::WINDOW_ID)
+            .and_then(|window| sample(window.native.pid, x, y));
+        pointer.send_if_modified(|previous| {
+            let unchanged = match (&*previous, &shape) {
+                (None, None) => true,
+                (Some(a), Some(b)) => {
+                    a.width == b.width
+                        && a.height == b.height
+                        && a.hot_x == b.hot_x
+                        && a.hot_y == b.hot_y
+                        && a.data == b.data
+                }
+                _ => false,
+            };
+            if unchanged {
+                return false;
+            }
+            trace!(?shape, "RemoteApp pointer changed");
+            *previous = shape;
+            true
+        });
     }
 
     fn window_at(&self, x: i32, y: i32) -> Option<&RemoteWindow> {
@@ -825,17 +1022,6 @@ impl Controller {
                     && i64::from(x) < i64::from(b.x) + i64::from(b.width)
                     && i64::from(y) < i64::from(b.y) + i64::from(b.height)
             })
-    }
-
-    fn post(&mut self, input: InputEvent) {
-        if let Err(error) = native::post_input(input, &mut self.pressed_buttons, None) {
-            if !self.reported_missing_input {
-                warn!(%error, "Input injection failed");
-                self.reported_missing_input = true;
-            }
-        } else {
-            self.pressed_keys.record(input);
-        }
     }
 
     async fn refresh_applications(&mut self, mut running: impl FnMut(i32, &str) -> Option<bool>) {
@@ -871,7 +1057,10 @@ impl Controller {
         }
     }
 
-    async fn poll(&mut self) {
+    async fn poll(&mut self, motion_tick: bool) {
+        if self.pending_capture.is_some() {
+            return;
+        }
         self.refresh_applications(native::is_running).await;
         if self.gfx.is_some() && !self.check_console() {
             return;
@@ -880,8 +1069,11 @@ impl Controller {
         if self.client_status.is_none() || !graphics_ready {
             if self.startup_deadline.is_some_and(|deadline| deadline <= Instant::now()) {
                 warn!(
+                    generation = self.generation,
+                    pending_executes = self.pending_executes.len(),
                     rail_ready = self.client_status.is_some(),
-                    graphics_ready, "RemoteApp channel startup timed out"
+                    graphics_ready,
+                    "RemoteApp channel startup timed out"
                 );
                 self.disconnect(ProtocolIndependentCode::ServerDeniedConnection);
             }
@@ -909,7 +1101,8 @@ impl Controller {
                     .get(&window.id)
                     .is_some_and(|old| old.native.pid == window.pid && !old.native.is_popup())
         });
-        if !current.is_empty() && Permissions::query().accessibility {
+        let can_position = !current.is_empty() && Permissions::query().accessibility;
+        if can_position {
             for pid in pids {
                 if let Err(error) = native::reconcile_windows(pid, &mut current) {
                     trace!(pid, %error, "Accessibility window reconciliation unavailable");
@@ -940,10 +1133,18 @@ impl Controller {
 
         let deadline = Instant::now() + WRITE_TIMEOUT;
         let orders = self.window_orders(&current);
-        // Issue surface deletions before the corresponding RAIL window deletions.
-        if !orders.is_empty()
-            && let Err(error) = self.send_graphics(Vec::new())
-        {
+        // Surface deletions must precede the corresponding RAIL deletions.
+        let deleting = orders.iter().any(|order| {
+            matches!(
+                order,
+                WindowingOrder::Window(WindowOrder {
+                    body: WindowOrderBody::Deleted,
+                    ..
+                })
+            )
+        });
+        let updated = !orders.is_empty();
+        if deleting && let Err(error) = self.send_graphics(Vec::new()) {
             warn!(%error, "Could not delete graphics surfaces; disconnecting the client");
             self.disconnect(ProtocolIndependentCode::ServerDeniedConnection);
             return;
@@ -967,6 +1168,15 @@ impl Controller {
                 return;
             }
         }
+        // During a resize, mstsc can briefly restore the old size if the scaled frame arrives first.
+        if updated
+            && !deleting
+            && let Err(error) = self.send_graphics(Vec::new())
+        {
+            warn!(%error, "Could not present resize preview; disconnecting the client");
+            self.disconnect(ProtocolIndependentCode::ServerDeniedConnection);
+            return;
+        }
         if !self.desktop_hooked && !self.check_console() {
             return;
         }
@@ -977,10 +1187,48 @@ impl Controller {
             }
         }
         self.update_grace(Instant::now(), !current.is_empty() || self.test_pattern.is_some());
+        // A selection needs fresh pixels during the drag, but capturing a moving window delays its next position.
+        let feedback = Instant::now() < self.feedback_until;
+        let moving = self.input.pressed_buttons & Button::Left.bit() != 0
+            && self.windows.values().any(|window| {
+                window
+                    .checked_placement
+                    .is_some_and(|(bounds, _)| bounds != window.native.bounds)
+            });
+        if moving && (motion_tick || updated) {
+            return;
+        }
+        if can_position && self.input.pressed_buttons == 0 {
+            match native::work_area() {
+                Ok(area) => self.fit_windows(area),
+                Err(error) => trace!(%error, "Main display work area unavailable"),
+            }
+        }
+        self.update_pointer(native::pointer_shape);
 
         self.poll_count = self.poll_count.wrapping_add(1);
-        if self.frame_ack_deadline.is_none() && self.poll_count.is_multiple_of(CAPTURE_EVERY) {
-            self.update_pixels().await;
+        if self.frame_ack_deadline.is_none()
+            && (motion_tick || (feedback && !moving) || self.poll_count.is_multiple_of(CAPTURE_EVERY))
+        {
+            self.update_pixels();
+        }
+    }
+
+    fn fit_windows(&mut self, area: Bounds) {
+        for window in self.windows.values_mut() {
+            let native = &window.native;
+            if native.minimized || native.is_popup() || native.id == test_pattern::WINDOW_ID {
+                window.checked_placement = None;
+                continue;
+            }
+            let placement = (native.bounds, area);
+            if window.checked_placement == Some(placement) {
+                continue;
+            }
+            window.checked_placement = Some(placement);
+            if let Err(error) = native::fit_window(native, area) {
+                warn!(window_id = window.rail_id, %error, "Could not fit window to main display");
+            }
         }
     }
 
@@ -1018,13 +1266,14 @@ impl Controller {
                 if window.announced.is_none() {
                     continue;
                 }
-                if let Some((surface, _, _)) = window.surface
-                    && let Some(handle) = &self.gfx
-                {
-                    handle
-                        .lock()
-                        .expect("graphics pipeline lock poisoned")
-                        .delete_surface(surface);
+                if let Some(handle) = &self.gfx {
+                    let mut gfx = handle.lock().expect("graphics pipeline lock poisoned");
+                    if let Some((surface, _, _)) = window.surface {
+                        gfx.delete_surface(surface);
+                    }
+                    if let Some(preview) = window.preview {
+                        gfx.delete_surface(preview);
+                    }
                 }
                 orders.push(WindowingOrder::Window(WindowOrder {
                     window_id: window.rail_id,
@@ -1048,13 +1297,16 @@ impl Controller {
                     rail_id: self.next_rail_id,
                     owner: None,
                     native: native.clone(),
+                    displayed: native.bounds,
                     surface: None,
+                    preview: None,
                     sent: Vec::new(),
                     valid: Vec::new(),
                     next_strip: 0,
                     missing_image_deadline: None,
                     announced: None,
                     restore_bounds: None,
+                    checked_placement: None,
                 },
             );
             self.next_rail_id += 1;
@@ -1082,17 +1334,37 @@ impl Controller {
             } else {
                 ShowState::Show
             };
-            if entry.announced == Some(show_state) && entry.native == *native && entry.owner == owner {
+            let bounds = match entry.checked_placement {
+                Some((checked, area)) if checked != native.bounds && !native.minimized && !native.is_popup() => {
+                    native.bounds.fit_inside(area)
+                }
+                _ => native.bounds,
+            };
+            // Keep hit testing and Accessibility matching in native coordinates, not preview coordinates.
+            entry.native.bounds = native.bounds;
+            let properties_changed =
+                entry.announced != Some(show_state) || entry.native != *native || entry.owner != owner;
+            if !properties_changed && entry.displayed == bounds {
                 continue;
             }
             let is_new = entry.announced.is_none();
             if native.minimized {
                 entry.missing_image_deadline = None;
             }
+            let old = entry.displayed;
+            if self.input.pressed_buttons & Button::Left.bit() != 0
+                && (old.width, old.height) != (bounds.width, bounds.height)
+                && !native.minimized
+                && !native.is_popup()
+                && let Some(handle) = &self.gfx
+            {
+                entry.preview_resize(handle, bounds);
+            }
+            entry.displayed = bounds;
             entry.native = native.clone();
             entry.owner = owner;
             entry.announced = Some(show_state);
-            orders.push(window_state_order(entry, is_new));
+            orders.push(window_state_order(entry, is_new, properties_changed));
             if is_new
                 && !native.is_popup()
                 && self
@@ -1179,16 +1451,19 @@ impl Controller {
             .is_some_and(|gfx| gfx.lock().expect("graphics pipeline lock poisoned").is_ready())
     }
 
-    async fn update_pixels(&mut self) {
-        let targets = self
+    fn update_pixels(&mut self) {
+        let targets: Vec<_> = self
             .windows
             .values()
+            .filter(|window| window.needs_capture(&self.input))
             .map(|window| &window.native)
-            .filter(|window| window.id != test_pattern::WINDOW_ID && !window.minimized)
             .map(|window| (window.id, window.pid, window.bounds))
             .collect();
-        let result = native::capture_windows(targets).await;
-        self.finish_capture(Instant::now(), result);
+        if targets.is_empty() {
+            self.finish_capture(Instant::now(), Ok(Vec::new()));
+        } else {
+            self.pending_capture = Some(Box::pin(native::capture_windows(targets)));
+        }
     }
 
     fn finish_capture(&mut self, now: Instant, result: anyhow::Result<Vec<Capture>>) {
@@ -1209,10 +1484,7 @@ impl Controller {
         };
         // A sheet can disappear between discovery and capture without taking down the session.
         for (&id, window) in &mut self.windows {
-            if id == test_pattern::WINDOW_ID || window.native.minimized {
-                continue;
-            }
-            if captures.iter().any(|capture| capture.id == id) {
+            if !window.needs_capture(&self.input) || captures.iter().any(|capture| capture.id == id) {
                 window.missing_image_deadline = None;
             } else if *window
                 .missing_image_deadline
@@ -1283,6 +1555,7 @@ impl Controller {
         if gfx.surface_ids().next().is_none() {
             for window in self.windows.values_mut() {
                 window.surface = None;
+                window.preview = None;
             }
         }
         let mut remaining = MAX_STRIPS_PER_BATCH;
@@ -1340,7 +1613,9 @@ impl Controller {
                 let Some(surface) = gfx.create_surface_with_format(width, height, PixelFormat::XRgb) else {
                     return;
                 };
-                gfx.map_surface_to_window(surface, u64::from(window.rail_id), capture.width, capture.height);
+                if window.preview.is_none() {
+                    gfx.map_surface_to_window(surface, u64::from(window.rail_id), capture.width, capture.height);
+                }
                 window.surface = Some((surface, capture.width, capture.height));
                 window.valid.clear();
                 surface
@@ -1359,6 +1634,9 @@ impl Controller {
         // Continually changing upper rows must not starve the rest of a large window.
         let start = window.next_strip;
         for strip in (start..strips).chain(0..start) {
+            if window.preview.is_some() && window.valid[strip] {
+                break;
+            }
             let row_start = strip * rows_per_strip;
             let row_end = (row_start + rows_per_strip).min(height_rows);
             let range = row_start * row..row_end * row;
@@ -1384,6 +1662,16 @@ impl Controller {
             *remaining -= 1;
             trace!(window = capture.id, strip, "Sent window strip");
         }
+
+        // The replacement fills top to bottom, so its last strip completes the image.
+        // Present it at native scale in its own frame so mstsc repaints the entire window.
+        if let Some(preview) = window.preview
+            && window.valid[strips - 1]
+            && gfx.map_surface_to_scaled_window(surface, u64::from(window.rail_id), capture.width, capture.height)
+        {
+            gfx.delete_surface(preview);
+            window.preview = None;
+        }
     }
 }
 
@@ -1408,9 +1696,9 @@ fn window_order_batches(orders: Vec<WindowingOrder>) -> Vec<Vec<WindowingOrder>>
     batches
 }
 
-fn window_state_order(window: &RemoteWindow, is_new: bool) -> WindowingOrder {
+fn window_state_order(window: &RemoteWindow, is_new: bool, properties_changed: bool) -> WindowingOrder {
     let native = &window.native;
-    let bounds = native.bounds;
+    let bounds = window.displayed;
     let offset = WindowPoint {
         x: bounds.x,
         y: bounds.y,
@@ -1427,28 +1715,30 @@ fn window_state_order(window: &RemoteWindow, is_new: bool) -> WindowingOrder {
     };
     let popup = native.is_popup();
     // TitleInfo allows 520 bytes of UTF-16; keep the full native title for Accessibility matching.
-    let mut units = 0;
-    let title = native
-        .title
-        .as_deref()
-        .unwrap_or_default()
-        .chars()
-        .take_while(|ch| {
-            units += ch.len_utf16();
-            units <= 260
-        })
-        .collect();
+    let title = properties_changed.then(|| {
+        let mut units = 0;
+        native
+            .title
+            .as_deref()
+            .unwrap_or_default()
+            .chars()
+            .take_while(|ch| {
+                units += ch.len_utf16();
+                units <= 260
+            })
+            .collect()
+    });
     WindowingOrder::Window(WindowOrder {
         window_id: window.rail_id,
         is_new,
         body: WindowOrderBody::State(Box::new(WindowState {
-            owner_window_id: Some(window.owner.unwrap_or(0)),
-            style: Some(WindowStyle {
+            owner_window_id: properties_changed.then_some(window.owner.unwrap_or(0)),
+            style: properties_changed.then_some(WindowStyle {
                 style: if popup { STYLE_POPUP } else { STYLE_DOCUMENT },
                 extended_style: if popup { EX_STYLE_POPUP } else { 0 },
             }),
-            show_state: window.announced,
-            title: Some(title),
+            show_state: window.announced.filter(|_| properties_changed),
+            title,
             client_offset: Some(offset),
             client_area_size: Some(size),
             window_offset: Some(offset),
@@ -1500,6 +1790,8 @@ mod tests {
             key: Default::default(),
             username: String::new(),
             password: String::new(),
+            desktop: None,
+            clipboard_text: false,
             publications: BTreeMap::new(),
         };
         Controller::new(Arc::new(config), mpsc::channel(1).0, || true)
@@ -1568,15 +1860,18 @@ mod tests {
         let before = pattern.render();
         controller.test_pattern = Some(pattern);
         controller.window_orders(&[window(42, 0), native]);
-        controller.on_mouse(MouseEvent::Move { x: 150, y: 150 });
+        controller.on_mouse(MouseEvent::Move { x: 150, y: 150 }, Instant::now());
         controller.on_keyboard(KeyboardEvent::UnicodePressed(65));
         assert!(controller.test_pattern.as_ref().unwrap().render().bgrx == before.bgrx);
-        controller.on_mouse(MouseEvent::Button {
-            x: 150,
-            y: 150,
-            button: MouseButton::Left,
-            pressed: true,
-        });
+        controller.on_mouse(
+            MouseEvent::Button {
+                x: 150,
+                y: 150,
+                button: MouseButton::Left,
+                pressed: true,
+            },
+            Instant::now(),
+        );
         let clicked = controller.test_pattern.as_ref().unwrap().render();
         controller.on_keyboard(KeyboardEvent::UnicodePressed(65));
         assert!(controller.test_pattern.unwrap().render().bgrx != clicked.bgrx);
@@ -1757,13 +2052,14 @@ mod tests {
         assert!(output.try_recv().is_err());
     }
 
-    // oracle: mutant a full controller queue drops the only key release without ending the connection
+    // oracle: mutant a stalled capture blocks cleanup when a full input queue loses the only key release
     #[tokio::test]
     async fn lost_key_release_ends_the_backlogged_connection() {
         use ironrdp_server::RdpServerInputHandler as _;
 
         let (mut controller, _client, mut output) = connected_controller();
         controller.desktop_synchronized();
+        controller.pending_capture = Some(Box::pin(core::future::pending()));
         let (tx, rx) = mpsc::channel(1);
         let (end, ended) = watch::channel(None);
         let mut input = crate::server::Input(tx, end);
@@ -2046,6 +2342,31 @@ mod tests {
         ));
     }
 
+    // oracle: spec MS-RDPERP §2.2.2.3.1 Client Execute PDU and §2.2.2.3.2 Server Execute Result PDU
+    #[test]
+    fn expanding_empty_launch_fields_preserves_the_alias_and_flags() {
+        let (mut controller, _client, mut rx) = connected_controller();
+        Arc::get_mut(&mut controller.config)
+            .unwrap()
+            .publications
+            .insert("pattern".into(), Publication::TestPattern);
+        let flags = ExecutePdu::EXPAND_WORKING_DIRECTORY | ExecutePdu::EXPAND_ARGUMENTS;
+        controller.on_execute(ExecutePdu {
+            flags,
+            executable: "||pattern".into(),
+            working_directory: String::new(),
+            arguments: String::new(),
+        });
+        let ServerEvent::StaticChannelWithCompletion { payload, .. } = rx.try_recv().unwrap() else {
+            panic!("expected an Execute Result");
+        };
+        assert!(matches!(
+            decode::<RailPdu>(&payload).unwrap(),
+            RailPdu::ExecuteResult(ExecuteResultPdu { result: ExecuteResult::Ok, flags: echoed, executable, .. })
+                if echoed == flags && executable == "||pattern"
+        ));
+    }
+
     // oracle: mutant reconnecting during last-window grace disconnects a new client before its first launch
     #[test]
     fn empty_reconnect_does_not_inherit_last_window_grace() {
@@ -2067,6 +2388,32 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(ServerEvent::Disconnect(_))));
     }
 
+    // oracle: mutant repeated samples flood the display queue or leave a stale cursor after the window closes
+    #[test]
+    fn pointer_tracks_only_changes_over_published_windows() {
+        let mut controller = controller();
+        let (tx, mut rx) = watch::channel(None);
+        controller.pointer = Some(tx);
+        controller.window_orders(&[window(42, 0)]);
+        let shape = |hot_x| RGBAPointer {
+            cache_index: 0,
+            width: 2,
+            height: 1,
+            hot_x,
+            hot_y: 0,
+            data: vec![255; 8],
+        };
+        controller.update_pointer(|_, _, _| Some(shape(0)));
+        assert_eq!(rx.borrow_and_update().as_ref().unwrap().hot_x, 0);
+        controller.update_pointer(|_, _, _| Some(shape(0)));
+        assert!(!rx.has_changed().unwrap());
+        controller.update_pointer(|_, _, _| Some(shape(1)));
+        assert!(rx.has_changed().unwrap());
+        controller.window_orders(&[]);
+        controller.update_pointer(|_, _, _| panic!("sampled outside published windows"));
+        assert!(rx.borrow_and_update().is_none());
+    }
+
     // oracle: mutant a graphics handle without a capability exchange holds the only connection indefinitely
     #[tokio::test]
     async fn incomplete_graphics_negotiation_disconnects_without_launching() {
@@ -2077,6 +2424,7 @@ mod tests {
             .handle(ControllerEvent::Graphics {
                 generation: current_generation(),
                 handle: Arc::new(std::sync::Mutex::new(gfx)),
+                pointer: None,
                 deadline: Instant::now(),
             })
             .await;
@@ -2089,8 +2437,8 @@ mod tests {
             }))
             .await;
 
-        controller.poll().await;
-        controller.poll().await;
+        controller.poll(false).await;
+        controller.poll(false).await;
         assert!(matches!(
             rx.try_recv(),
             Ok(ServerEvent::Disconnect(ErrorInfo::ProtocolIndependentCode(
@@ -2117,13 +2465,35 @@ mod tests {
         }
     }
 
+    // oracle: reference mstsc took up to 330 ms to show a keystroke on the idle capture schedule.
+    #[tokio::test]
+    async fn a_keypress_repaints_on_the_next_poll_without_waiting_for_an_idle_capture() {
+        let (mut controller, mut client, mut rx) = connected_controller();
+        let gfx = controller.gfx.clone().unwrap();
+        let pattern = TestPattern::new();
+        controller.window_orders(&[pattern.native_window()]);
+        controller.desktop_synchronized();
+        controller.test_pattern = Some(pattern);
+        controller.update_pixels();
+        deliver_graphics(&mut client, &gfx, rx.try_recv().unwrap());
+        let before = client.drain_window_updates();
+
+        controller
+            .handle(ControllerEvent::Keyboard(KeyboardEvent::UnicodePressed(65)))
+            .await;
+        controller.poll(false).await;
+        deliver_graphics(&mut client, &gfx, rx.try_recv().expect("missing keyboard feedback"));
+        let after = client.drain_window_updates();
+        assert!(after[0].data != before[0].data);
+    }
+
     // oracle: mutant a discarded snapshot lets the server send pixels for an unannounced window
     #[tokio::test]
     async fn discarded_desktop_snapshot_disconnects_before_pixels() {
         let (mut controller, _client, mut rx) = connected_controller();
         controller.test_pattern = Some(TestPattern::new());
         controller.poll_count = CAPTURE_EVERY - 1;
-        tokio::join!(controller.poll(), async {
+        tokio::join!(controller.poll(false), async {
             let request = rx.recv().await.unwrap();
             assert!(matches!(request, ServerEvent::WindowingOrders(_)));
             drop(request);
@@ -2267,6 +2637,164 @@ mod tests {
         assert!(!controller.desktop_hooked);
     }
 
+    // oracle: reference TextEdit reached (947,281) during a drag but only (910,261) fits on the Mac.
+    #[test]
+    fn drag_preview_stops_at_the_edge_before_release() {
+        let mut controller = controller();
+        let mut doc = window(42, 0);
+        doc.bounds = Bounds {
+            x: 212,
+            y: 59,
+            width: 818,
+            height: 455,
+        };
+        controller.window_orders(core::slice::from_ref(&doc));
+        controller.desktop_synchronized();
+        controller.fit_windows(Bounds {
+            x: 0,
+            y: 30,
+            width: 1728,
+            height: 686,
+        });
+        doc.bounds.x = 947;
+        doc.bounds.y = 281;
+        controller.input.pressed_buttons = Button::Left.bit();
+        let orders = controller.window_orders(core::slice::from_ref(&doc));
+        controller.input.pressed_buttons = 0;
+        let WindowingOrder::Window(WindowOrder {
+            body: WindowOrderBody::State(state),
+            ..
+        }) = &orders[0]
+        else {
+            panic!("missing window position");
+        };
+        assert_eq!(state.window_offset, Some(WindowPoint { x: 910, y: 261 }));
+        doc.bounds.x = 910;
+        doc.bounds.y = 261;
+        assert!(controller.window_orders(&[doc]).is_empty());
+    }
+
+    // oracle: mutant mstsc receives the scaled preview while its window still has the previous size
+    #[tokio::test]
+    async fn a_live_resize_sends_the_window_size_before_the_preview() {
+        let (mut controller, mut client, mut rx) = connected_controller();
+        let gfx = controller.gfx.clone().unwrap();
+        let mut pattern = TestPattern::new();
+        let mut bounds = pattern.native_window().bounds;
+        controller.window_orders(&[pattern.native_window()]);
+        controller.desktop_synchronized();
+        controller.finish_capture(Instant::now(), Ok(vec![pattern.render()]));
+        deliver_graphics(&mut client, &gfx, rx.try_recv().unwrap());
+        let _ = client.drain_window_updates();
+
+        bounds.width += 100;
+        pattern.set_bounds(bounds);
+        controller.test_pattern = Some(pattern);
+        controller.input.pressed_buttons = Button::Left.bit();
+        let first = tokio::select! {
+            () = controller.poll(true) => panic!("resize did not wait for the window order"),
+            event = rx.recv() => event,
+        };
+        controller.input.pressed_buttons = 0;
+        assert!(matches!(first, Some(ServerEvent::WindowingOrders(_))));
+    }
+
+    // oracle: mutant a geometry update reapplies the window's show state and frame style during a drag
+    #[test]
+    fn a_resize_updates_geometry_without_reshowing_the_window() {
+        let mut controller = controller();
+        let mut doc = window(42, 0);
+        controller.window_orders(core::slice::from_ref(&doc));
+        controller.desktop_synchronized();
+        doc.bounds.width = 800;
+        let orders = controller.window_orders(&[doc]);
+        let WindowingOrder::Window(WindowOrder {
+            body: WindowOrderBody::State(state),
+            ..
+        }) = &orders[0]
+        else {
+            panic!("missing window size");
+        };
+        assert_eq!(state.window_size.as_ref().unwrap().width, 800);
+        assert!(state.show_state.is_none() && state.style.is_none());
+    }
+
+    // oracle: spec MS-RDPEGFX §3.3.5.23 Processing an RDPGFX_MAP_SURFACE_TO_SCALED_WINDOW_PDU message
+    #[test]
+    fn live_resize_previews_the_previous_image_before_the_next_capture() {
+        let (mut controller, mut client, mut rx) = connected_controller();
+        let gfx = controller.gfx.clone().unwrap();
+        let mut doc = window(42, 0);
+        controller.window_orders(core::slice::from_ref(&doc));
+        controller.desktop_synchronized();
+        let pixel = Capture {
+            id: 42,
+            width: 1,
+            height: 1,
+            bgrx: vec![3, 2, 1, 0],
+        };
+        controller.finish_capture(Instant::now(), Ok(vec![pixel]));
+        deliver_graphics(&mut client, &gfx, rx.try_recv().unwrap());
+        let _ = client.drain_window_updates();
+        assert!(controller.graphics_writable(Instant::now()));
+        controller.input.pressed_buttons = Button::Left.bit();
+        doc.bounds.width = 3;
+        doc.bounds.height = 2;
+        controller.window_orders(&[doc]);
+        controller.send_graphics(Vec::new()).unwrap();
+        deliver_graphics(&mut client, &gfx, rx.try_recv().expect("missing live resize preview"));
+        let updates = client.drain_window_updates();
+        let preview = updates.last().unwrap();
+        assert_eq!((preview.width, preview.height), (3, 2));
+        assert_eq!(preview.data, [1, 2, 3, 255].repeat(6));
+
+        // A long resize intentionally skips screenshots while the preview supplies the pixels.
+        let now = Instant::now();
+        controller.finish_capture(now, Ok(Vec::new()));
+        controller.finish_capture(now + Duration::from_secs(6), Ok(Vec::new()));
+        assert!(rx.try_recv().is_err(), "resize disconnected while showing the preview");
+    }
+
+    // oracle: reference mstsc showed blank lower rows or a stretched title bar without a full native-scale repaint.
+    #[test]
+    fn resize_keeps_the_preview_until_all_rows_are_ready() {
+        let (mut controller, mut client, mut rx) = connected_controller();
+        let gfx = controller.gfx.clone().unwrap();
+        let mut doc = window(42, 0);
+        controller.window_orders(core::slice::from_ref(&doc));
+        controller.desktop_synchronized();
+        let image = |width, height, value| Capture {
+            id: 42,
+            width,
+            height,
+            bgrx: vec![value; usize::try_from(width * height * 4).unwrap()],
+        };
+        controller.finish_capture(Instant::now(), Ok(vec![image(1, 1, 0)]));
+        deliver_graphics(&mut client, &gfx, rx.try_recv().unwrap());
+        let _ = client.drain_window_updates();
+        assert!(controller.graphics_writable(Instant::now()));
+        controller.input.pressed_buttons = Button::Left.bit();
+        doc.bounds.width = 256;
+        doc.bounds.height = 61;
+        controller.window_orders(&[doc]);
+        controller.input.pressed_buttons = 0;
+        controller.send_graphics(Vec::new()).unwrap();
+        deliver_graphics(&mut client, &gfx, rx.try_recv().unwrap());
+        let _ = client.drain_window_updates();
+        // The last strip fills the frame queue, so the mapping must wait for its acknowledgement.
+        gfx.lock().unwrap().set_max_frames_in_flight(1);
+        for _ in 0..2 {
+            controller.finish_capture(Instant::now(), Ok(vec![image(256, 61, 77)]));
+            deliver_graphics(&mut client, &gfx, rx.try_recv().unwrap());
+            assert!(client.drain_window_updates().is_empty());
+        }
+        controller.finish_capture(Instant::now(), Ok(vec![image(256, 61, 77)]));
+        deliver_graphics(&mut client, &gfx, rx.try_recv().unwrap());
+        let updates = client.drain_window_updates();
+        assert_eq!(updates.last().unwrap().data, [77, 77, 77, 255].repeat(256 * 61));
+        assert_eq!(gfx.lock().unwrap().surface_ids().count(), 1);
+    }
+
     // oracle: spec MS-RDPEGFX §3.2.5.10 Sending an RDPGFX_DELETE_SURFACE_PDU message
     // oracle: mutant a resize or close leaves a mapped surface allocated on the client
     #[tokio::test]
@@ -2294,7 +2822,7 @@ mod tests {
             assert_eq!(u32::from(client.drain_window_updates()[0].width), width);
             previous = Some(surfaces[0]);
         }
-        tokio::join!(controller.poll(), async {
+        tokio::join!(controller.poll(false), async {
             deliver_graphics(&mut client, &gfx, rx.recv().await.unwrap());
             assert!(matches!(rx.recv().await, Some(ServerEvent::WindowingOrders(_))));
         });

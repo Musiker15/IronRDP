@@ -1,4 +1,4 @@
-//! Public macOS APIs used to launch, observe, capture, and control published applications.
+//! Public macOS APIs for sharing the main display or individual applications.
 //!
 //! Every function here acts on the logged-in user's desktop.
 //! Capture needs Screen Recording permission, and input and window control need Accessibility permission;
@@ -15,15 +15,16 @@ use block2::RcBlock;
 use ironrdp_pdu::window::IconInfo;
 use objc2::rc::Retained;
 use objc2::{AnyThread as _, MainThreadMarker};
-use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication, NSScreen};
+use objc2_app_kit::{NSApplicationActivationOptions, NSCursor, NSRunningApplication, NSScreen};
 use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{CFArray, CFBoolean, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
-    CGBitmapContextCreate, CGColorSpace, CGContext, CGDataProvider, CGDisplayBounds, CGEvent, CGEventFlags,
-    CGEventTapLocation, CGEventType, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, CGMainDisplayID, CGMouseButton,
-    CGPreflightPostEventAccess, CGPreflightScreenCaptureAccess, CGScrollEventUnit, CGSessionCopyCurrentDictionary,
-    CGWindowListCopyWindowInfo, CGWindowListCreate, CGWindowListOption, kCGNullWindowID, kCGWindowBounds,
-    kCGWindowIsOnscreen, kCGWindowLayer, kCGWindowName, kCGWindowNumber, kCGWindowOwnerPID,
+    CGBitmapContextCreate, CGColorSpace, CGContext, CGDataProvider, CGDisplayBounds, CGEvent, CGEventField,
+    CGEventFlags, CGEventTapLocation, CGEventType, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, CGMainDisplayID,
+    CGMouseButton, CGPreflightPostEventAccess, CGPreflightScreenCaptureAccess, CGScrollEventUnit,
+    CGSessionCopyCurrentDictionary, CGWindowListCopyWindowInfo, CGWindowListCreate, CGWindowListOption,
+    kCGNullWindowID, kCGWindowBounds, kCGWindowIsOnscreen, kCGWindowLayer, kCGWindowName, kCGWindowNumber,
+    kCGWindowOwnerPID,
 };
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString, ns_string};
 use objc2_screen_capture_kit::{
@@ -96,6 +97,21 @@ pub(crate) struct Bounds {
     pub(crate) height: u32,
 }
 
+impl Bounds {
+    pub(crate) fn fit_inside(self, area: Self) -> Self {
+        let width = self.width.min(area.width);
+        let height = self.height.min(area.height);
+        Self {
+            x: self.x.clamp(area.x, area.x.saturating_add_unsigned(area.width - width)),
+            y: self
+                .y
+                .clamp(area.y, area.y.saturating_add_unsigned(area.height - height)),
+            width,
+            height,
+        }
+    }
+}
+
 /// A window belonging to a published application.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NativeWindow {
@@ -117,18 +133,22 @@ impl NativeWindow {
     }
 }
 
-/// Main display size in points, which is also the RDP desktop size.
+/// Main display size in logical points.
 pub(crate) fn main_display_size() -> (u16, u16) {
     let bounds = CGDisplayBounds(CGMainDisplayID());
     (clamp_u16(bounds.size.width), clamp_u16(bounds.size.height))
 }
 
-fn work_area() -> anyhow::Result<Bounds> {
+pub(crate) fn work_area() -> anyhow::Result<Bounds> {
     let mtm = MainThreadMarker::new().context("screen geometry requires the main thread")?;
     let screen = NSScreen::screens(mtm)
         .firstObject()
         .context("main display unavailable")?;
     let frame = screen.visibleFrame();
+    ensure!(
+        1.0 <= frame.size.width && 1.0 <= frame.size.height,
+        "empty main display work area"
+    );
     // AppKit measures from the bottom left, Accessibility from the top left.
     Ok(Bounds {
         x: round_i32(frame.origin.x),
@@ -465,34 +485,81 @@ pub(crate) fn application_icons(pid: i32) -> Option<[IconInfo; 2]> {
     Some([render_icon(&image, 16)?, render_icon(&image, 32)?])
 }
 
-fn render_icon(image: &CGImage, dimension: u16) -> Option<IconInfo> {
-    let side = usize::from(dimension);
-    let mut pixels = vec![0u8; side * side * 4];
+fn bottom_up_bgra(image: &CGImage, width: u16, height: u16) -> Option<Vec<u8>> {
+    let mut pixels = vec![0u8; usize::from(width) * usize::from(height) * 4];
     let space = CGColorSpace::new_device_rgb()?;
     // SAFETY: The context has exclusive use of the BGRA buffer until it is dropped below.
     let context = unsafe {
         CGBitmapContextCreate(
             pixels.as_mut_ptr().cast(),
-            side,
-            side,
+            usize::from(width),
+            usize::from(height),
             8,
-            side * 4,
+            usize::from(width) * 4,
             Some(&space),
             CGImageByteOrderInfo::Order32Little.0 | CGImageAlphaInfo::PremultipliedFirst.0,
         )
     }?;
-    // RAIL stores both bitmaps bottom-up.
-    let extent = f64::from(dimension);
-    CGContext::translate_ctm(Some(&context), 0.0, extent);
+    CGContext::translate_ctm(Some(&context), 0.0, f64::from(height));
     CGContext::scale_ctm(Some(&context), 1.0, -1.0);
-    let rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(extent, extent));
+    let rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(f64::from(width), f64::from(height)));
     CGContext::draw_image(Some(&context), rect, Some(image));
     drop(context);
+    Some(pixels)
+}
 
-    let mut mask = vec![0; side * side / 8];
-    for (index, pixel) in pixels.chunks_exact(4).enumerate() {
-        if pixel[3] == 0 {
-            mask[index / 8] |= 0x80 >> (index % 8);
+pub(crate) fn pointer_shape(pid: i32, x: u16, y: u16) -> Option<ironrdp_server::RGBAPointer> {
+    let event = CGEvent::new(None)?;
+    let location = CGEvent::location(Some(&event));
+    if (round_i32(location.x), round_i32(location.y)) != (i32::from(x), i32::from(y))
+        || check_pointer_target(pid, x, y).is_err()
+    {
+        return None;
+    }
+
+    // UNTESTED: Check arrow and I-beam transitions in another app after macOS upgrades.
+    // AppKit may return nil in the future, and currentCursor only describes this process.
+    #[expect(
+        deprecated,
+        reason = "ScreenCaptureKit cannot supply a separate system cursor image and hotspot"
+    )]
+    let cursor = NSCursor::currentSystemCursor()?;
+    let image = cursor.image();
+    // SAFETY: AppKit accepts a null destination rectangle and no context or hints.
+    let bitmap = unsafe { image.CGImageForProposedRect_context_hints(core::ptr::null_mut(), None, None) }?;
+    render_cursor(&bitmap, image.size(), cursor.hotSpot())
+}
+
+fn render_cursor(image: &CGImage, size: CGSize, hotspot: CGPoint) -> Option<ironrdp_server::RGBAPointer> {
+    if !(0.0 < size.width && 0.0 < size.height && size.width.is_finite() && size.height.is_finite()) {
+        return None;
+    }
+    // DisplayContext exposes cache capacity but not the negotiated large-pointer flags.
+    let scale = (32.0 / size.width.max(size.height)).min(1.0);
+    let width = clamp_u16(size.width * scale);
+    let height = clamp_u16(size.height * scale);
+    Some(ironrdp_server::RGBAPointer {
+        cache_index: 0,
+        width,
+        height,
+        hot_x: u16::try_from(round_i32(hotspot.x * scale)).ok()?.min(width - 1),
+        hot_y: u16::try_from(round_i32(hotspot.y * scale)).ok()?.min(height - 1),
+        data: bottom_up_bgra(image, width, height)?,
+    })
+}
+
+fn render_icon(image: &CGImage, dimension: u16) -> Option<IconInfo> {
+    let side = usize::from(dimension);
+    let pixels = bottom_up_bgra(image, dimension, dimension)?;
+
+    // mstsc expects each 1-bpp mask row to start on a DWORD boundary.
+    let mask_stride = side.div_ceil(32) * 4;
+    let mut mask = vec![0; mask_stride * side];
+    for (row, mask_row) in pixels.chunks_exact(side * 4).zip(mask.chunks_exact_mut(mask_stride)) {
+        for (x, pixel) in row.chunks_exact(4).enumerate() {
+            if pixel[3] == 0 {
+                mask_row[x / 8] |= 0x80 >> (x % 8);
+            }
         }
     }
     Some(IconInfo {
@@ -554,6 +621,10 @@ pub(crate) enum WindowAction {
 /// The Accessibility window is identified by its owner, bounds, and title, because public APIs expose no mapping
 /// from a window server number to an Accessibility element; an ambiguous match is an error rather than a guess.
 pub(crate) async fn window_action(window: &NativeWindow, action: WindowAction) -> anyhow::Result<Bounds> {
+    let action = match action {
+        WindowAction::Move(bounds) if !window.is_popup() => WindowAction::Move(bounds.fit_inside(work_area()?)),
+        other => other,
+    };
     let deadline = Instant::now() + WINDOW_ACTION_MATCH_TIMEOUT;
     let window_id = window.id;
     loop {
@@ -573,6 +644,26 @@ pub(crate) async fn window_action(window: &NativeWindow, action: WindowAction) -
     }
 }
 
+pub(crate) fn fit_window(window: &NativeWindow, area: Bounds) -> anyhow::Result<()> {
+    let bounds = window.bounds.fit_inside(area);
+    if bounds == window.bounds {
+        return Ok(());
+    }
+    // Recheck against the full process snapshot, not just the windows that fit in the RAIL list.
+    let snapshot = list_windows(&[window.pid])?;
+    let Some(current) = snapshot
+        .iter()
+        .find(|w| w.id == window.id && w.bounds == window.bounds && !w.minimized)
+    else {
+        return Ok(());
+    };
+    ensure!(
+        window_action_once(&snapshot, current, WindowAction::Move(bounds))?,
+        "no matching Accessibility window"
+    );
+    Ok(())
+}
+
 fn window_action_once(snapshot: &[NativeWindow], window: &NativeWindow, action: WindowAction) -> anyhow::Result<bool> {
     ensure!(
         Permissions::query().accessibility,
@@ -580,6 +671,18 @@ fn window_action_once(snapshot: &[NativeWindow], window: &NativeWindow, action: 
     );
     // SAFETY: creating an application element has no preconditions.
     let app = unsafe { AXUIElement::new_application(window.pid) };
+    // AppKit exposes a focused sheet through AXFocusedWindow but not necessarily through AXWindows.
+    // Waiting for it in AXWindows stalls input each time mstsc echoes activation.
+    if action == WindowAction::Raise
+        && is_active(window.pid)
+        && let Ok(focused) = ax_attribute(&app, "AXFocusedWindow")
+        && let Some(sheet) = focused.downcast_ref::<AXUIElement>()
+        && ax_string(sheet, "AXRole").as_deref() == Some("AXSheet")
+        && let Some(index) = unique_window(snapshot, window.pid, ax_bounds(sheet)?, || ax_string(sheet, "AXTitle"))
+        && snapshot[index].id == window.id
+    {
+        return Ok(true);
+    }
     let windows = ax_attribute(&app, "AXWindows").context("read AXWindows")?;
     // SAFETY: AXWindows is a CFArray of AXUIElement.
     let windows: &CFArray<AXUIElement> = unsafe { &*(core::ptr::from_ref::<CFType>(&windows).cast()) };
@@ -784,6 +887,7 @@ pub(crate) enum InputEvent {
 pub(crate) fn post_input(
     event: InputEvent,
     pressed_buttons: &mut u8,
+    click_count: u32,
     release_flags: Option<&mut CGEventFlags>,
 ) -> anyhow::Result<()> {
     ensure!(
@@ -841,6 +945,7 @@ pub(crate) fn post_input(
     let event = created.ok_or_else(|| anyhow!("macOS could not create the input event"))?;
     ensure!(console_active(), "console session is no longer active");
     if let Some((bit, pressed)) = button_state {
+        CGEvent::set_integer_value_field(Some(&event), CGEventField::MouseEventClickState, i64::from(click_count));
         if pressed {
             *pressed_buttons |= bit;
         } else {
@@ -857,7 +962,7 @@ pub(crate) fn post_input(
     Ok(())
 }
 
-/// Window pixels as B, G, R, X bytes per pixel with no row padding.
+/// Captured pixels as B, G, R, X bytes per pixel with no row padding.
 pub(crate) struct Capture {
     pub(crate) id: u32,
     pub(crate) width: u32,
@@ -871,6 +976,37 @@ enum CaptureEvent {
     Failed(anyhow::Error),
 }
 
+enum Source {
+    Windows(Vec<(u32, i32, Bounds)>),
+    Desktop {
+        id: u32,
+        width: u16,
+        height: u16,
+        show_cursor: bool,
+    },
+}
+
+pub(crate) async fn capture_desktop(id: u32, width: u16, height: u16, show_cursor: bool) -> anyhow::Result<Capture> {
+    let mut images = capture_batch(
+        || {
+            start_capture(Source::Desktop {
+                id,
+                width,
+                height,
+                show_cursor,
+            })
+        },
+        CAPTURE_TIMEOUT,
+    )
+    .await?;
+    let image = images.pop().context("desktop image unavailable")?;
+    ensure!(
+        (image.width, image.height) == (u32::from(width), u32::from(height)),
+        "desktop image dimensions changed"
+    );
+    Ok(image)
+}
+
 /// Captures each window in `targets` at its size in points.
 ///
 /// Fails as a whole when Screen Recording permission is missing; individual windows that disappear are omitted.
@@ -878,13 +1014,20 @@ pub(crate) async fn capture_windows(targets: Vec<(u32, i32, Bounds)>) -> anyhow:
     if targets.is_empty() {
         return Ok(Vec::new());
     }
-    ensure!(
-        CGPreflightScreenCaptureAccess(),
-        "Screen Recording permission is not granted"
-    );
+    capture_batch(|| start_capture(Source::Windows(targets.clone())), CAPTURE_TIMEOUT).await
+}
+
+fn start_capture(source: Source) -> mpsc::UnboundedReceiver<CaptureEvent> {
     // INVARIANT: One discovery result and at most one callback per target can enter this queue.
     // The receiver owns completed pixels so a stalled callback cannot retain them after timeout.
     let (tx, rx) = mpsc::unbounded_channel();
+    if !console_active() || !CGPreflightScreenCaptureAccess() {
+        let _ = tx.send(CaptureEvent::Failed(anyhow!(
+            "active console and Screen Recording permission required"
+        )));
+        return rx;
+    }
+    let windows_only = matches!(source, Source::Windows(_));
     let handler = RcBlock::new(
         move |content: *mut SCShareableContent, error: *mut objc2_foundation::NSError| {
             if tx.is_closed() {
@@ -899,6 +1042,42 @@ pub(crate) async fn capture_windows(targets: Vec<(u32, i32, Bounds)>) -> anyhow:
                     message.unwrap_or_default()
                 )));
                 return;
+            };
+            let display_id = match &source {
+                Source::Windows(_) => CGMainDisplayID(),
+                Source::Desktop { id, .. } => *id,
+            };
+            // SAFETY: These are valid display objects from the shareable content.
+            let Some(display) = (unsafe { content.displays() })
+                .iter()
+                .find(|display| unsafe { display.displayID() } == display_id)
+            else {
+                let _ = tx.send(CaptureEvent::Failed(anyhow!("main display unavailable for capture")));
+                return;
+            };
+            let targets = match &source {
+                Source::Desktop {
+                    width,
+                    height,
+                    show_cursor,
+                    ..
+                } => {
+                    if tx.send(CaptureEvent::Selected(1)).is_err() {
+                        return;
+                    }
+                    // SAFETY: The display comes from this snapshot, and the exclusion list is empty.
+                    let filter = unsafe {
+                        SCContentFilter::initWithDisplay_excludingWindows(
+                            SCContentFilter::alloc(),
+                            &display,
+                            &NSArray::new(),
+                        )
+                    };
+                    let config = stream_config(usize::from(*width), usize::from(*height), *show_cursor);
+                    request_image(&tx, display_id, &filter, &config);
+                    return;
+                }
+                Source::Windows(targets) => targets,
             };
             // SAFETY: `content` is a valid shareable-content object for the duration of the handler.
             let windows = unsafe { content.windows() };
@@ -922,16 +1101,6 @@ pub(crate) async fn capture_windows(targets: Vec<(u32, i32, Bounds)>) -> anyhow:
             if tx.send(CaptureEvent::Selected(selected.len())).is_err() || selected.is_empty() {
                 return;
             }
-            // SAFETY: these are valid display objects from the shareable content.
-            let Some(display) = (unsafe { content.displays() })
-                .iter()
-                .find(|display| unsafe { display.displayID() } == CGMainDisplayID())
-            else {
-                let _ = tx.send(CaptureEvent::Failed(anyhow!(
-                    "main display is not available for window capture"
-                )));
-                return;
-            };
             for (window, width, height) in selected {
                 if tx.is_closed() {
                     return;
@@ -950,70 +1119,101 @@ pub(crate) async fn capture_windows(targets: Vec<(u32, i32, Bounds)>) -> anyhow:
                         &NSArray::from_slice(&[window.as_ref()]),
                     )
                 };
-                // SAFETY: creating and configuring a stream configuration has no preconditions.
-                let config = unsafe { SCStreamConfiguration::new() };
-                // SAFETY: as above.
-                unsafe { config.setWidth(usize::try_from(width).unwrap_or(usize::MAX)) };
-                // SAFETY: as above.
-                unsafe { config.setHeight(usize::try_from(height).unwrap_or(usize::MAX)) };
-                // SAFETY: as above.
-                unsafe { config.setShowsCursor(false) };
-                // SAFETY: as above.
+                let config = stream_config(
+                    usize::try_from(width).unwrap_or(usize::MAX),
+                    usize::try_from(height).unwrap_or(usize::MAX),
+                    false,
+                );
+                // SAFETY: The stream configuration is newly allocated.
                 unsafe { config.setIgnoreShadowsDisplay(true) };
                 // SAFETY: as above.
                 unsafe { config.setIncludeChildWindows(false) };
                 // SAFETY: the frame is in the main display's logical coordinate system.
                 unsafe { config.setSourceRect(frame) };
-                let tx = tx.clone();
-                let on_image = RcBlock::new(move |image: *mut CGImage, error: *mut objc2_foundation::NSError| {
-                    if !tx.is_closed() {
-                        // SAFETY: A non-null image is valid for the duration of the callback.
-                        let capture = unsafe { image.as_ref() }.and_then(|image| image_to_bgrx(id, image));
-                        if capture.is_none() {
-                            // SAFETY: A non-null error is valid for the duration of the callback.
-                            let error = unsafe { error.as_ref() }.map(|e| e.localizedDescription().to_string());
-                            tracing::debug!(id, ?error, "Window image unavailable");
-                        }
-                        let _ = tx.send(CaptureEvent::Image(capture));
-                    }
-                });
-                // SAFETY: the filter, configuration, and handler are valid for the call.
-                unsafe {
-                    SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(
-                        &filter,
-                        &config,
-                        Some(&on_image),
-                    );
-                }
+                request_image(&tx, id, &filter, &config);
             }
         },
     );
     // SAFETY: the handler is valid for the call and copied by the framework.
     unsafe {
         SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
-            true, true, &handler,
+            windows_only,
+            true,
+            &handler,
         )
     };
 
-    drop(handler);
-    collect_captures(rx, CAPTURE_TIMEOUT).await
+    rx
 }
 
-async fn collect_captures(
-    mut rx: mpsc::UnboundedReceiver<CaptureEvent>,
+fn stream_config(width: usize, height: usize, show_cursor: bool) -> Retained<SCStreamConfiguration> {
+    // SAFETY: Creating and configuring a stream configuration has no preconditions.
+    let config = unsafe { SCStreamConfiguration::new() };
+    // SAFETY: As above.
+    unsafe { config.setWidth(width) };
+    // SAFETY: As above.
+    unsafe { config.setHeight(height) };
+    // SAFETY: As above.
+    unsafe { config.setShowsCursor(show_cursor) };
+    config
+}
+
+fn request_image(
+    tx: &mpsc::UnboundedSender<CaptureEvent>,
+    id: u32,
+    filter: &SCContentFilter,
+    config: &SCStreamConfiguration,
+) {
+    let tx = tx.clone();
+    let on_image = RcBlock::new(move |image: *mut CGImage, error: *mut objc2_foundation::NSError| {
+        if !tx.is_closed() {
+            // SAFETY: A non-null image is valid for the duration of the callback.
+            let capture = unsafe { image.as_ref() }.and_then(|image| image_to_bgrx(id, image));
+            if capture.is_none() {
+                // SAFETY: A non-null error is valid for the duration of the callback.
+                let error = unsafe { error.as_ref() }.map(|e| e.localizedDescription().to_string());
+                tracing::debug!(id, ?error, "Capture image unavailable");
+            }
+            let _ = tx.send(CaptureEvent::Image(capture));
+        }
+    });
+    // SAFETY: The filter, configuration, and handler are valid for the call.
+    unsafe {
+        SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(filter, config, Some(&on_image));
+    }
+}
+
+async fn capture_batch(
+    mut start: impl FnMut() -> mpsc::UnboundedReceiver<CaptureEvent>,
     timeout: Duration,
 ) -> anyhow::Result<Vec<Capture>> {
     let deadline = tokio::time::Instant::now() + timeout;
+    let mut rx = start();
+    let mut retried = false;
     let mut captures = Vec::new();
     let mut remaining = None;
     while remaining != Some(0) {
-        let event = tokio::time::timeout_at(deadline, rx.recv())
+        let Some(event) = tokio::time::timeout_at(deadline, rx.recv())
             .await
             .with_context(|| match remaining {
-                None => "window capture timed out during shareable-content discovery".to_owned(),
-                Some(count) => format!("window capture timed out waiting for image callbacks (pending: {count})"),
+                None => "capture timed out during shareable-content discovery".to_owned(),
+                Some(count) => format!("capture timed out waiting for image callbacks (pending: {count})"),
             })?
-            .context("window capture was abandoned")?;
+        else {
+            // ScreenCaptureKit released the completion blocks without calling them.
+            // Retry a fresh snapshot once within the original deadline, never a partial batch.
+            ensure!(!retried, "capture abandoned twice (pending: {remaining:?})");
+            ensure!(
+                tokio::time::Instant::now() < deadline,
+                "capture deadline expired before retry"
+            );
+            tracing::warn!(?remaining, "Capture callbacks abandoned; retrying discovery");
+            retried = true;
+            captures.clear();
+            remaining = None;
+            rx = start();
+            continue;
+        };
         match event {
             CaptureEvent::Failed(error) => return Err(error),
             CaptureEvent::Selected(count) => remaining = Some(count),
@@ -1086,6 +1286,51 @@ mod tests {
         assert!(!owns_console(&NSDictionary::new(), 501));
     }
 
+    // oracle: mutant a missing callback ends the session or mixes stale pixels into the next batch
+    #[tokio::test]
+    async fn abandoned_capture_restarts_once_without_partial_pixels() {
+        let mut attempts = 0;
+        let captures = capture_batch(
+            || {
+                attempts += 1;
+                let (tx, rx) = mpsc::unbounded_channel();
+                tx.send(CaptureEvent::Selected(2)).unwrap();
+                tx.send(CaptureEvent::Image(Some(Capture {
+                    id: attempts,
+                    width: 1,
+                    height: 1,
+                    bgrx: vec![0; 4],
+                })))
+                .unwrap();
+                if attempts == 2 {
+                    tx.send(CaptureEvent::Image(None)).unwrap();
+                }
+                rx
+            },
+            CAPTURE_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        assert_eq!(captures.iter().map(|image| image.id).collect::<Vec<_>>(), [2]);
+    }
+
+    // oracle: mutant repeated abandonment spins until the capture deadline
+    #[tokio::test]
+    async fn repeated_abandonment_stops_after_one_retry() {
+        let mut attempts = 0;
+        let result = capture_batch(
+            || {
+                attempts += 1;
+                assert!(attempts <= 2);
+                mpsc::unbounded_channel().1
+            },
+            CAPTURE_TIMEOUT,
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(attempts, 2);
+    }
+
     // oracle: mutant a stalled callback retains a partial batch and accepts late images after timeout
     #[tokio::test]
     async fn stalled_batch_discards_pixels_and_rejects_late_callbacks() {
@@ -1099,16 +1344,87 @@ mod tests {
         })))
         .unwrap();
         tx.send(CaptureEvent::Image(None)).unwrap();
-        let Err(error) = collect_captures(rx, Duration::ZERO).await else {
+        let mut receiver = Some(rx);
+        let Err(error) = capture_batch(|| receiver.take().unwrap(), Duration::ZERO).await else {
             panic!("a partial batch was returned");
         };
         assert!(error.to_string().contains("pending: 1"));
         assert!(tx.send(CaptureEvent::Image(None)).is_err());
     }
 
-    // oracle: reference a red lower-left pixel on an otherwise transparent 16-by-16 CoreGraphics canvas
+    // oracle: reference TextEdit in mstsc at (947,281) overran the Mac work area by just 37 and 20 points.
     #[test]
-    fn icon_color_and_mask_start_at_the_lower_left() {
+    fn releasing_beyond_the_edge_only_corrects_the_overflow() {
+        let area = Bounds {
+            x: 0,
+            y: 30,
+            width: 1728,
+            height: 686,
+        };
+        let document = Bounds {
+            x: 947,
+            y: 281,
+            width: 818,
+            height: 455,
+        };
+        assert_eq!(
+            document.fit_inside(area),
+            Bounds {
+                x: 910,
+                y: 261,
+                ..document
+            }
+        );
+    }
+
+    // oracle: reference TextEdit at (1443,684) had its bottom-right pixel outside the Mac work area.
+    #[test]
+    fn offscreen_document_keeps_its_size_and_reachable_resize_corner() {
+        let area = Bounds {
+            x: 0,
+            y: 30,
+            width: 1728,
+            height: 686,
+        };
+        let document = Bounds {
+            x: 1443,
+            y: 684,
+            width: 603,
+            height: 505,
+        };
+        let fitted = document.fit_inside(area);
+        assert_eq!((fitted.width, fitted.height), (603, 505));
+        assert!((0..=1125).contains(&fitted.x));
+        assert!((30..=211).contains(&fitted.y));
+        assert_eq!(fitted.fit_inside(area), fitted);
+    }
+
+    // oracle: reference a 900-point-wide work area to the right of a 60-point Dock
+    #[test]
+    fn oversized_window_keeps_the_axis_that_already_fits() {
+        let area = Bounds {
+            x: 60,
+            y: 30,
+            width: 900,
+            height: 700,
+        };
+        let document = Bounds {
+            x: -200,
+            y: 80,
+            width: 1200,
+            height: 400,
+        };
+        assert_eq!(
+            document.fit_inside(area),
+            Bounds {
+                x: 60,
+                width: 900,
+                ..document
+            }
+        );
+    }
+
+    fn red_corner() -> CFRetained<CGImage> {
         let space = CGColorSpace::new_device_rgb().unwrap();
         // SAFETY: A null data pointer requests a CoreGraphics-owned buffer.
         let canvas = unsafe {
@@ -1132,10 +1448,28 @@ mod tests {
             Some(&canvas),
             CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(1.0, 1.0)),
         );
-        let image = objc2_core_graphics::CGBitmapContextCreateImage(Some(&canvas)).unwrap();
+        objc2_core_graphics::CGBitmapContextCreateImage(Some(&canvas)).unwrap()
+    }
+
+    // oracle: reference a red lower-left pixel on an otherwise transparent 16-by-16 CoreGraphics canvas
+    #[test]
+    fn icon_color_and_mask_start_at_the_lower_left() {
+        let image = red_corner();
         let icon = render_icon(&image, 16).unwrap();
         assert_eq!(&icon.bits_color[..8], &[0, 0, 255, 255, 0, 0, 0, 0]);
-        assert_eq!(&icon.bits_mask[..2], &[0x7f, 0xff]);
+        // oracle: spec MS-RDPERP §4.1.1.3 shows a 64-byte mask for a 16x16, 32-bpp icon.
+        assert_eq!(icon.bits_mask.len(), 64);
+        assert_eq!(&icon.bits_mask[..6], &[0x7f, 0xff, 0, 0, 0xff, 0xff]);
+    }
+
+    // oracle: spec MS-RDPBCGR §2.2.9.1.1.4.4 and §2.2.9.1.1.4.5, bottom-up pixels and top-left hotspot
+    #[test]
+    fn cursor_preserves_color_and_scales_the_hotspot_with_the_image() {
+        let shape = render_cursor(&red_corner(), CGSize::new(64.0, 32.0), CGPoint::new(12.0, 8.0)).unwrap();
+        assert_eq!((shape.width, shape.height), (32, 16));
+        assert_eq!((shape.hot_x, shape.hot_y), (6, 4));
+        assert_eq!(&shape.data[..4], &[0, 0, 255, 255]);
+        assert_eq!(&shape.data[15 * 32 * 4..][..4], &[0; 4]);
     }
 
     // oracle: reference AppKit sheet 2089 on document 1324, coincident with document 1378
