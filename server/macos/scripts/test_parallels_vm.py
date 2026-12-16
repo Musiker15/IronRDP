@@ -48,6 +48,22 @@ class LaunchAgentTests(unittest.TestCase):
 
 
 class ModeTests(unittest.TestCase):
+    # oracle: mutant rich or file sharing launches the server but leaves clipboard redirection off in mstsc.
+    def test_profile_enables_only_explicit_clipboard_redirection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tool = Path(directory) / "prlctl"
+            tool.write_text("#!/bin/sh\n[ \"$1\" = list ] || exit 1\necho 'IP Addresses: 10.211.55.8'\n")
+            tool.chmod(0o755)
+            for flag in ("CLIPBOARD_RICH", "CLIPBOARD_FILES", "WINDOWS_SHORTCUTS", "CLIENT_KEYBOARD_LAYOUT"):
+                with self.subTest(flag=flag):
+                    profile = subprocess.check_output(
+                        ["/bin/bash", str(SCRIPT), "profile"],
+                        env={"PATH": directory + os.pathsep + os.environ["PATH"], "IRONRDP_" + flag: "1"},
+                        text=True,
+                    )
+                    self.assertIn("redirectclipboard:i:" + ("1" if flag.startswith("CLIPBOARD") else "0"), profile)
+                    self.assertIn("drivestoredirect:s:\n", profile)
+
     # oracle: mutant a desktop profile starts a published program or a RemoteApp profile shares the desktop.
     def test_profiles_select_only_the_requested_mode(self):
         with tempfile.TemporaryDirectory() as directory:

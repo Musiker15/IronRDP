@@ -71,7 +71,10 @@ While you drag or resize, the server tracks window geometry separately from scre
 Clients that support scaled graphics show a stretched preview during resizing until the new image is ready.
 The preview stops at the nearest edge of the Mac work area, even on a larger client desktop.
 On release, the server moves the document window just far enough to fit and shrinks it only if it exceeds the work area.
-The server continues to process input while macOS captures window images and refreshes them more often during interaction.
+During interaction, the server uses the latest live frame for the active window and falls back to screenshots when no fresh frame is available.
+It continues to process input during capture.
+After the initial repaint, it sends changed regions rather than full-width rows when the client can accept them separately.
+Activating a document asks macOS to make that specific window the application's main window without promoting floating panels or sheets.
 Double-clicks and triple-clicks use the Mac's double-click interval.
 When the last published window closes, the server disconnects the client after 20 seconds; it never logs the user out.
 Opening another window cancels the countdown, and a new connection starts without one.
@@ -85,17 +88,32 @@ If ScreenCaptureKit drops a callback, the server discards the incomplete batch a
 In RemoteApp mode, launching a real application without Screen Recording fails with `E_ACCESSDENIED` rather than presenting an empty window.
 The server disconnects if ScreenCaptureKit discovery fails, a capture batch times out, or a visible window produces no image for five seconds.
 
-## Sharing clipboard text
+## Keyboard and mouse shortcuts
+
+RemoteApp forwards physical key positions by default.
+Use `--windows-shortcuts` to map common editing shortcuts such as Ctrl+C, Ctrl+V and Ctrl+Z to Command and Ctrl+click to Command+click.
+Known standalone terminal apps keep Control, but an embedded terminal inherits its host application's shortcuts.
+Use `--client-keyboard-layout` to translate printable keys using a matching layout installed on the Mac without switching the Mac's input source.
+Unknown layouts and shortcuts keep their physical key positions.
+
+## Clipboard sharing
 
 Clipboard sharing is off by default.
-Enable `--clipboard-text` and the client's clipboard redirection to exchange plain Unicode text in either mode.
+Enable clipboard redirection on the client and choose what to share in either server mode:
+
+- `--clipboard-text` shares plain Unicode text.
+- `--clipboard-rich` includes plain text, HTML, RTF and images.
+- `--clipboard-files` independently enables on-demand file and folder transfers without redirecting drives.
+
 **The Mac pasteboard belongs to the entire login, including unpublished apps.**
-The client can replace its contents on connection and read text copied on the Mac after the clipboard channel starts.
+The client can replace its contents on connection and read copies made on the Mac after the clipboard channel starts.
 In a VM, Parallels clipboard sharing can extend that access to the host.
 
-The server transfers only `CF_UNICODETEXT`, not files or images.
-It rejects text larger than 1 MiB including the UTF-16 terminator.
-With this option enabled, an incoming static-channel message over 8 MiB ends the session to bound reassembly memory.
+Plain text is limited to 1 MiB including the UTF-16 terminator.
+Rich clipboard limits each HTML or RTF representation to 4 MiB and each bitmap to 16 MiB.
+A file list can contain up to 1,000 entries, including folders.
+An incoming static-channel message over 8 MiB ends the session to bound memory use.
+With `--clipboard-rich`, this limit rises to 20 MiB.
 
 ## Current limits
 
@@ -109,10 +127,9 @@ Move the window clear of the obstruction before retrying.
 On disconnect, the server releases held physical keys, Unicode input, and mouse buttons only while it still owns the console.
 If the input queue cannot accept a release, the server disconnects the client to trigger that cleanup.
 These checks do not isolate the shared desktop: focus and stacking can change between a check and the Quartz event.
-Scancode input maps physical key positions rather than translating through the active keyboard layout.
 RemoteApp does not mirror the macOS menu bar.
 In the test VM, Control-F2 focused the menu bar, Right twice selected TextEdit's File menu, and Down opened it as a RemoteApp window.
-RDP Unicode input is supported, but input methods and keyboard-layout compatibility have not been validated.
+RDP Unicode input is supported, but input methods have not been validated.
 RAIL window actions require a unique Accessibility match in both directions.
 When visible documents share the same bounds, the server uses their titles to identify a sheet's owner only if all titles are available and exactly one matches.
 The server uses the minimized state to distinguish otherwise identical windows and refuses ambiguous actions.
@@ -152,7 +169,8 @@ The default is RemoteApp with TextEdit and the test pattern.
 To share the whole VM desktop instead, unset `IRONRDP_PUBLISH` and run `IRONRDP_MODE=desktop server/macos/scripts/parallels-vm.sh run`.
 Use `start` instead of `run` to switch modes without rebuilding the deployed binary.
 Set `IRONRDP_NATIVE_PIXELS=1` or `IRONRDP_SHOW_CURSOR=1` for the corresponding desktop option.
-Set `IRONRDP_CLIPBOARD_TEXT=1` only if you intend to share the [console pasteboard](#sharing-clipboard-text).
+Set `IRONRDP_WINDOWS_SHORTCUTS=1` or `IRONRDP_CLIENT_KEYBOARD_LAYOUT=1` for the corresponding RemoteApp input options.
+Set `IRONRDP_CLIPBOARD_TEXT=1`, `IRONRDP_CLIPBOARD_RICH=1` or `IRONRDP_CLIPBOARD_FILES=1` only if you intend to share the [console pasteboard](#clipboard-sharing).
 
 Files reach the guest over `prlctl exec`, so the guest needs neither shared folders nor SSH.
 The script signs each build with a stable local certificate, preserving privacy permissions across redeployments.

@@ -10,7 +10,8 @@ use tokio::sync::{Notify, mpsc};
 use tokio::time::{sleep, timeout};
 
 use super::*;
-use crate::clipboard::{MAX_MESSAGE_SIZE, tests::Board};
+use crate::clipboard::MAX_MESSAGE_SIZE;
+use crate::clipboard::tests::Board;
 use crate::native::{Button, InputEvent};
 
 const INITIAL: Geometry = Geometry {

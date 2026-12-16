@@ -13,10 +13,10 @@ use ironrdp_pdu::rdp::capability_sets::{Rail, RailSupportLevel, WindowList, Wind
 use ironrdp_pdu::rdp::client_info::ClientInfoFlags;
 use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode};
 use ironrdp_server::{
-    ConnectionHandler, ConnectionPolicy, Credentials, DesktopSize, DisplayContext, GfxContext, GfxServerFactory,
-    KeyboardEvent, MouseEvent, PostConnectionAction, RdpServer, RdpServerDisplay, RdpServerDisplayUpdates,
-    RdpServerInputHandler, ServerError, ServerErrorExt as _, ServerErrorKind, ServerEvent, ServerEventSender,
-    ServerResult, TlsIdentityCtx,
+    ConnectionHandler, ConnectionInfo, ConnectionPolicy, Credentials, DesktopSize, DisplayContext, GfxContext,
+    GfxServerFactory, KeyboardEvent, MouseEvent, PostConnectionAction, RdpServer, RdpServerDisplay,
+    RdpServerDisplayUpdates, RdpServerInputHandler, ServerError, ServerErrorExt as _, ServerErrorKind, ServerEvent,
+    ServerEventSender, ServerResult, TlsIdentityCtx,
 };
 use objc2::rc::autoreleasepool;
 use tokio::sync::{mpsc, watch};
@@ -135,15 +135,24 @@ async fn serve(config: Config) -> anyhow::Result<()> {
             .with_input_handler(Input(tx.clone(), end.clone()))
             .with_display_handler(Display { tx: tx.clone(), size })
             .with_remote_app(Some(remote_app_capabilities()))
-            .with_static_channel_factory(Box::new(RailFactory { controller: tx }))
+            .with_static_channel_factory(Box::new(RailFactory { controller: tx.clone() }))
             .with_gfx_factory(Some(Box::new(graphics)))
-            .with_connection_handler(Some(Box::new(Connections(end))))
+            .with_connection_handler(Some(Box::new(Connections {
+                end,
+                layouts: config.client_keyboard_layout.then_some(tx),
+            })))
     };
-    let builder = if config.clipboard_text {
-        info!("Sharing plain text with the console user's clipboard");
+    let builder = if config.clipboard_text || config.clipboard_rich || config.clipboard_files {
+        let clipboard = crate::clipboard::Factory::new(&config);
+        info!(
+            text = config.clipboard_text || config.clipboard_rich,
+            rich = config.clipboard_rich,
+            files = config.clipboard_files,
+            "Sharing the console user's clipboard"
+        );
         builder
-            .with_max_static_channel_message_size(crate::clipboard::MAX_MESSAGE_SIZE)
-            .with_cliprdr_factory(Some(Box::new(crate::clipboard::Factory::default())))
+            .with_max_static_channel_message_size(clipboard.max_message_size())
+            .with_cliprdr_factory(Some(Box::new(clipboard)))
     } else {
         builder
     };
@@ -295,14 +304,30 @@ impl GraphicsPipelineHandler for GfxHandler {
     }
 
     fn max_frames_in_flight(&self) -> u32 {
-        // Each uncompressed window strip is its own frame.
+        // Each uncompressed window region is its own frame.
         crate::controller::MAX_STRIPS_PER_BATCH
     }
 }
 
-struct Connections(watch::Sender<Option<ConnectionEnd>>);
+struct Connections {
+    end: watch::Sender<Option<ConnectionEnd>>,
+    layouts: Option<mpsc::Sender<ControllerEvent>>,
+}
 
 impl ConnectionHandler for Connections {
+    fn on_connection_info(&mut self, info: &ConnectionInfo) {
+        if let Some(tx) = &self.layouts
+            && tx
+                .try_send(ControllerEvent::KeyboardLayout {
+                    generation: current_generation(),
+                    klid: info.keyboard_layout,
+                })
+                .is_err()
+        {
+            warn!("Controller missed the client keyboard layout; using physical keys");
+        }
+    }
+
     fn on_client_info(&mut self, flags: ClientInfoFlags) -> ServerResult<()> {
         if !flags.contains(ClientInfoFlags::RAIL | ClientInfoFlags::HIDEF_RAIL_SUPPORTED) {
             return Err(ServerError::reason("client info", "Enhanced RemoteApp required"));
@@ -339,7 +364,7 @@ impl ConnectionHandler for Connections {
         error: Option<&ServerError>,
     ) -> PostConnectionAction {
         info!(%peer, ?duration, error = error.map(ToString::to_string), "Connection ended");
-        self.0
+        self.end
             .send_replace(Some(ConnectionEnd::Disconnected(current_generation())));
         PostConnectionAction::Continue
     }
@@ -353,7 +378,7 @@ mod tests {
     #[test]
     fn enhanced_only_server_requires_both_client_info_flags() {
         let (tx, _rx) = watch::channel(None);
-        let mut handler = Connections(tx);
+        let mut handler = Connections { end: tx, layouts: None };
         assert!(handler.on_client_info(ClientInfoFlags::RAIL).is_err());
         assert!(handler.on_client_info(ClientInfoFlags::HIDEF_RAIL_SUPPORTED).is_err());
         handler
@@ -365,7 +390,7 @@ mod tests {
     #[test]
     fn client_area_orders_require_extended_window_support() {
         let (tx, _rx) = watch::channel(None);
-        let mut handler = Connections(tx);
+        let mut handler = Connections { end: tx, layouts: None };
         let mut caps = remote_app_capabilities();
         caps.window_list.support_level = WindowSupportLevel::Supported;
         assert!(handler.on_remote_app_capabilities(Some(&caps)).is_err());

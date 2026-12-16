@@ -8,6 +8,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 use core::time::Duration;
 use std::process::Command;
+use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 use anyhow::{Context as _, anyhow, bail, ensure};
@@ -31,6 +32,10 @@ use objc2_screen_capture_kit::{
     SCContentFilter, SCScreenshotManager, SCShareableContent, SCStreamConfiguration, SCWindow,
 };
 use tokio::sync::mpsc;
+
+#[path = "native_stream.rs"]
+mod stream;
+pub(crate) use stream::WindowStream;
 
 const WINDOW_ACTION_MATCH_TIMEOUT: Duration = Duration::from_secs(2);
 const WINDOW_ACTION_MATCH_INTERVAL: Duration = Duration::from_millis(100);
@@ -671,6 +676,9 @@ fn window_action_once(snapshot: &[NativeWindow], window: &NativeWindow, action: 
     );
     // SAFETY: creating an application element has no preconditions.
     let app = unsafe { AXUIElement::new_application(window.pid) };
+    if action == WindowAction::Raise {
+        limit_activation_wait(&app)?;
+    }
     // AppKit exposes a focused sheet through AXFocusedWindow but not necessarily through AXWindows.
     // Waiting for it in AXWindows stalls input each time mstsc echoes activation.
     if action == WindowAction::Raise
@@ -689,6 +697,9 @@ fn window_action_once(snapshot: &[NativeWindow], window: &NativeWindow, action: 
 
     let mut matches = Vec::new();
     for element in windows.iter() {
+        if action == WindowAction::Raise {
+            limit_activation_wait(&element)?;
+        }
         let ax = AxWindow::read(&element)?;
         if !ax.matches(window, snapshot) {
             continue;
@@ -712,7 +723,18 @@ fn window_action_once(snapshot: &[NativeWindow], window: &NativeWindow, action: 
     match action {
         WindowAction::Raise => {
             activate(window.pid)?;
-            ax_perform(element, "AXRaise")
+            ax_perform(element, "AXRaise")?;
+            // Raising changes stacking, but some apps keep routing keys to the old main document.
+            // Sheets and floating panels must not replace their owner's main window.
+            if !window.is_popup() && !window.minimized {
+                if let Err(error) = ax_set_bool(element, "AXMain", true) {
+                    tracing::debug!(%error, "Window declined AXMain");
+                }
+                if let Err(error) = ax_set(&app, "AXMainWindow", element) {
+                    tracing::debug!(%error, "Application declined AXMainWindow");
+                }
+            }
+            Ok(())
         }
         WindowAction::Move(bounds) => ax_move(element, window.bounds, bounds),
         WindowAction::Maximize => {
@@ -736,6 +758,14 @@ fn window_action_once(snapshot: &[NativeWindow], window: &NativeWindow, action: 
         WindowAction::Close => ax_press_button(element, "AXCloseButton"),
     }?;
     Ok(true)
+}
+
+fn limit_activation_wait(element: &AXUIElement) -> anyhow::Result<()> {
+    // SAFETY: The timeout is positive and applies only to this element.
+    ax_check(
+        unsafe { element.set_messaging_timeout(0.25) },
+        "AXUIElementSetMessagingTimeout",
+    )
 }
 
 fn ax_move(element: &AXUIElement, current: Bounds, bounds: Bounds) -> anyhow::Result<()> {
@@ -888,6 +918,7 @@ pub(crate) fn post_input(
     event: InputEvent,
     pressed_buttons: &mut u8,
     click_count: u32,
+    modifiers: Option<CGEventFlags>,
     release_flags: Option<&mut CGEventFlags>,
 ) -> anyhow::Result<()> {
     ensure!(
@@ -952,6 +983,11 @@ pub(crate) fn post_input(
             *pressed_buttons &= !bit;
         }
     }
+    if let Some(flags) = modifiers {
+        // UNTESTED: Check Ctrl+C and Ctrl+click in a published app to verify that it honors
+        // event-local Command without changing the console's held modifier keys.
+        CGEvent::set_flags(Some(&event), flags);
+    }
     if let Some(flags) = release_flags {
         // Quartz can snapshot modifiers before an earlier key-up takes effect.
         // A disconnect release must never reassert a modifier already released in this batch.
@@ -977,7 +1013,7 @@ enum CaptureEvent {
 }
 
 enum Source {
-    Windows(Vec<(u32, i32, Bounds)>),
+    Windows(Vec<(u32, i32, Bounds)>, Weak<WindowStream>),
     Desktop {
         id: u32,
         width: u16,
@@ -1010,11 +1046,45 @@ pub(crate) async fn capture_desktop(id: u32, width: u16, height: u16, show_curso
 /// Captures each window in `targets` at its size in points.
 ///
 /// Fails as a whole when Screen Recording permission is missing; individual windows that disappear are omitted.
-pub(crate) async fn capture_windows(targets: Vec<(u32, i32, Bounds)>) -> anyhow::Result<Vec<Capture>> {
-    if targets.is_empty() {
-        return Ok(Vec::new());
+pub(crate) async fn capture_windows(
+    mut targets: Vec<(u32, i32, Bounds)>,
+    stream: Weak<WindowStream>,
+) -> anyhow::Result<Vec<Capture>> {
+    let deadline = tokio::time::Instant::now() + CAPTURE_TIMEOUT;
+    let live = stream.upgrade().and_then(|stream| {
+        let index = targets.iter().position(|&target| stream.matches(target))?;
+        stream.has_sample().then(|| targets.remove(index))
+    });
+    let mut images = if targets.is_empty() {
+        Vec::new()
+    } else {
+        capture_batch(
+            || start_capture(Source::Windows(targets.clone(), Weak::clone(&stream))),
+            CAPTURE_TIMEOUT,
+        )
+        .await?
+    };
+    // A newer frame may have arrived while the other windows were taking screenshots.
+    if let Some(target) = live {
+        if is_active(target.1)
+            && let Some(image) = stream.upgrade().and_then(|stream| stream.take())
+        {
+            tracing::trace!(id = image.id, "Using live window frame");
+            images.push(image);
+        } else {
+            let fallback = capture_batch(
+                || start_capture(Source::Windows(vec![target], Weak::clone(&stream))),
+                deadline.saturating_duration_since(tokio::time::Instant::now()),
+            )
+            .await?;
+            images.extend(fallback);
+        }
     }
-    capture_batch(|| start_capture(Source::Windows(targets.clone())), CAPTURE_TIMEOUT).await
+    ensure!(
+        console_active() && CGPreflightScreenCaptureAccess(),
+        "active console and Screen Recording permission required"
+    );
+    Ok(images)
 }
 
 fn start_capture(source: Source) -> mpsc::UnboundedReceiver<CaptureEvent> {
@@ -1027,7 +1097,7 @@ fn start_capture(source: Source) -> mpsc::UnboundedReceiver<CaptureEvent> {
         )));
         return rx;
     }
-    let windows_only = matches!(source, Source::Windows(_));
+    let windows_only = matches!(source, Source::Windows(..));
     let handler = RcBlock::new(
         move |content: *mut SCShareableContent, error: *mut objc2_foundation::NSError| {
             if tx.is_closed() {
@@ -1044,7 +1114,7 @@ fn start_capture(source: Source) -> mpsc::UnboundedReceiver<CaptureEvent> {
                 return;
             };
             let display_id = match &source {
-                Source::Windows(_) => CGMainDisplayID(),
+                Source::Windows(..) => CGMainDisplayID(),
                 Source::Desktop { id, .. } => *id,
             };
             // SAFETY: These are valid display objects from the shareable content.
@@ -1055,7 +1125,7 @@ fn start_capture(source: Source) -> mpsc::UnboundedReceiver<CaptureEvent> {
                 let _ = tx.send(CaptureEvent::Failed(anyhow!("main display unavailable for capture")));
                 return;
             };
-            let targets = match &source {
+            let (targets, stream) = match &source {
                 Source::Desktop {
                     width,
                     height,
@@ -1074,14 +1144,14 @@ fn start_capture(source: Source) -> mpsc::UnboundedReceiver<CaptureEvent> {
                         )
                     };
                     let config = stream_config(usize::from(*width), usize::from(*height), *show_cursor);
-                    request_image(&tx, display_id, &filter, &config);
+                    request_image(&tx, display_id, &filter, &config, Weak::new());
                     return;
                 }
-                Source::Windows(targets) => targets,
+                Source::Windows(targets, stream) => (targets, stream),
             };
             // SAFETY: `content` is a valid shareable-content object for the duration of the handler.
             let windows = unsafe { content.windows() };
-            let selected: Vec<(Retained<SCWindow>, u32, u32)> = targets
+            let selected: Vec<(Retained<SCWindow>, i32, Bounds)> = targets
                 .iter()
                 .filter_map(|&(id, pid, bounds)| {
                     windows
@@ -1095,13 +1165,13 @@ fn start_capture(source: Source) -> mpsc::UnboundedReceiver<CaptureEvent> {
                             // SAFETY: The returned owner is retained for this call.
                             owner.is_some_and(|app| unsafe { app.processID() } == pid)
                         })
-                        .map(|window| (window, bounds.width, bounds.height))
+                        .map(|window| (window, pid, bounds))
                 })
                 .collect();
             if tx.send(CaptureEvent::Selected(selected.len())).is_err() || selected.is_empty() {
                 return;
             }
-            for (window, width, height) in selected {
+            for (window, pid, bounds) in selected {
                 if tx.is_closed() {
                     return;
                 }
@@ -1120,8 +1190,8 @@ fn start_capture(source: Source) -> mpsc::UnboundedReceiver<CaptureEvent> {
                     )
                 };
                 let config = stream_config(
-                    usize::try_from(width).unwrap_or(usize::MAX),
-                    usize::try_from(height).unwrap_or(usize::MAX),
+                    usize::try_from(bounds.width).unwrap_or(usize::MAX),
+                    usize::try_from(bounds.height).unwrap_or(usize::MAX),
                     false,
                 );
                 // SAFETY: The stream configuration is newly allocated.
@@ -1130,7 +1200,17 @@ fn start_capture(source: Source) -> mpsc::UnboundedReceiver<CaptureEvent> {
                 unsafe { config.setIncludeChildWindows(false) };
                 // SAFETY: the frame is in the main display's logical coordinate system.
                 unsafe { config.setSourceRect(frame) };
-                request_image(&tx, id, &filter, &config);
+                let live = stream.upgrade().filter(|live| live.matches((id, pid, bounds)));
+                if let Some(live) = &live
+                    && round_i32(frame.origin.x) == bounds.x
+                    && round_i32(frame.origin.y) == bounds.y
+                    && round_u32(frame.size.width) == bounds.width
+                    && round_u32(frame.size.height) == bounds.height
+                {
+                    live.start(&filter, &config);
+                }
+                let live = live.as_ref().map(Arc::downgrade).unwrap_or_default();
+                request_image(&tx, id, &filter, &config, live);
             }
         },
     );
@@ -1163,10 +1243,14 @@ fn request_image(
     id: u32,
     filter: &SCContentFilter,
     config: &SCStreamConfiguration,
+    stream: Weak<WindowStream>,
 ) {
     let tx = tx.clone();
     let on_image = RcBlock::new(move |image: *mut CGImage, error: *mut objc2_foundation::NSError| {
         if !tx.is_closed() {
+            if let Some(stream) = stream.upgrade() {
+                stream.snapshot();
+            }
             // SAFETY: A non-null image is valid for the duration of the callback.
             let capture = unsafe { image.as_ref() }.and_then(|image| image_to_bgrx(id, image));
             if capture.is_none() {

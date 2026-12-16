@@ -16,6 +16,10 @@
 #   IRONRDP_NATIVE_PIXELS    1 for desktop backing pixels (default: 0)
 #   IRONRDP_SHOW_CURSOR      1 for a captured desktop cursor (default: 0)
 #   IRONRDP_CLIPBOARD_TEXT   1 to share text with the console pasteboard (default: 0)
+#   IRONRDP_CLIPBOARD_RICH   1 to share text, rich text and images (default: 0)
+#   IRONRDP_CLIPBOARD_FILES  1 to share files and folders (default: 0)
+#   IRONRDP_WINDOWS_SHORTCUTS 1 to map Windows editing shortcuts in RemoteApp (default: 0)
+#   IRONRDP_CLIENT_KEYBOARD_LAYOUT 1 to type with the client's layout in RemoteApp (default: 0)
 #   IRONRDP_PUBLISH          space-separated ALIAS=BUNDLE_ID publications (default: textedit=com.apple.TextEdit)
 #   IRONRDP_PORT             listener port in the guest (default: 3389)
 #   CARGO_PROFILE            cargo profile (default: dev)
@@ -241,12 +245,18 @@ chmod 600 \"\$dir/credentials\" \"\$dir/tls/key.pem\"
 
 select_mode() {
     local publication pixels=${IRONRDP_NATIVE_PIXELS:-0} cursor=${IRONRDP_SHOW_CURSOR:-0}
+    local shortcuts=${IRONRDP_WINDOWS_SHORTCUTS:-0} layout=${IRONRDP_CLIENT_KEYBOARD_LAYOUT:-0}
+    local text=${IRONRDP_CLIPBOARD_TEXT:-0} rich=${IRONRDP_CLIPBOARD_RICH:-0} files=${IRONRDP_CLIPBOARD_FILES:-0}
     [[ "$PORT" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$PORT" -le 65535 ] || fail "invalid IRONRDP_PORT"
     [[ "$pixels$cursor" =~ ^[01][01]$ ]] || fail "IRONRDP_NATIVE_PIXELS and IRONRDP_SHOW_CURSOR must be 0 or 1"
+    [[ "$shortcuts$layout" =~ ^[01]{2}$ ]] || fail "IRONRDP_WINDOWS_SHORTCUTS and IRONRDP_CLIENT_KEYBOARD_LAYOUT must be 0 or 1"
+    [[ "$text$rich$files" =~ ^[01]{3}$ ]] || fail "IRONRDP_CLIPBOARD_TEXT, IRONRDP_CLIPBOARD_RICH and IRONRDP_CLIPBOARD_FILES must be 0 or 1"
     case "${IRONRDP_MODE:-remoteapp}" in
         remoteapp)
             [ "$pixels$cursor" = 00 ] || fail "IRONRDP_NATIVE_PIXELS and IRONRDP_SHOW_CURSOR require desktop mode"
             mode_args=--publish-test-pattern
+            [ "$shortcuts" = 0 ] || mode_args="$mode_args --windows-shortcuts"
+            [ "$layout" = 0 ] || mode_args="$mode_args --client-keyboard-layout"
             ready='Serving RemoteApp'
             for publication in ${IRONRDP_PUBLISH:-textedit=com.apple.TextEdit}; do
                 [[ "$publication" =~ ^[a-zA-Z0-9_.-]+=[a-zA-Z0-9_.-]+$ ]] || fail "invalid IRONRDP_PUBLISH entry"
@@ -254,6 +264,7 @@ select_mode() {
             done
             ;;
         desktop)
+            [ "$shortcuts$layout" = 00 ] || fail "keyboard options require RemoteApp mode"
             [ -z "${IRONRDP_PUBLISH:-}" ] || fail "unset IRONRDP_PUBLISH for desktop mode"
             mode_args=--desktop
             [ "$pixels" = 0 ] || mode_args="$mode_args --native-pixels"
@@ -262,11 +273,11 @@ select_mode() {
             ;;
         *) fail "IRONRDP_MODE must be remoteapp or desktop" ;;
     esac
-    case "${IRONRDP_CLIPBOARD_TEXT:-0}" in
-        0) ;;
-        1) mode_args="$mode_args --clipboard-text" ;;
-        *) fail "IRONRDP_CLIPBOARD_TEXT must be 0 or 1" ;;
-    esac
+    redirect_clipboard=0
+    [ "$text$rich$files" = 000 ] || redirect_clipboard=1
+    [ "$text" = 0 ] || mode_args="$mode_args --clipboard-text"
+    [ "$rich" = 0 ] || mode_args="$mode_args --clipboard-rich"
+    [ "$files" = 0 ] || mode_args="$mode_args --clipboard-files"
 }
 
 profile() {
@@ -277,7 +288,7 @@ profile() {
         [[ "$alias" =~ ^[a-zA-Z0-9_.-]+$ ]] || fail "invalid IRONRDP_ALIAS"
     fi
     printf '%s\r\n' "full address:s:$ip:$PORT" 'username:s:ironrdp' 'enablecredsspsupport:i:1' \
-        "redirectclipboard:i:${IRONRDP_CLIPBOARD_TEXT:-0}" 'redirectprinters:i:0' 'redirectsmartcards:i:0' 'drivestoredirect:s:' 'audiomode:i:2'
+        "redirectclipboard:i:$redirect_clipboard" 'redirectprinters:i:0' 'redirectsmartcards:i:0' 'drivestoredirect:s:' 'audiomode:i:2'
     if [ "${IRONRDP_MODE:-remoteapp}" = remoteapp ]; then
         printf '%s\r\n' 'remoteapplicationmode:i:1' "remoteapplicationprogram:s:||$alias" \
             "remoteapplicationname:s:$alias" 'alternate shell:s:rdpinit.exe'

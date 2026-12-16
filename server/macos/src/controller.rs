@@ -7,7 +7,7 @@ use core::cmp::Reverse;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 
 use anyhow::Context as _;
@@ -15,7 +15,9 @@ use ironrdp_core::Encode as _;
 use ironrdp_dvc::{DvcMessageBatch, encode_dvc_messages};
 use ironrdp_egfx::pdu::PixelFormat;
 use ironrdp_egfx::server::GraphicsPipelineServer;
+use ironrdp_graphics::diff::{Rect, find_different_rects_sub};
 use ironrdp_pdu::geometry::ExclusiveRectangle;
+use ironrdp_pdu::input::fast_path::SynchronizeFlags;
 use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode};
 use ironrdp_pdu::window::{
     DesktopOrder, IconInfo, IconSource, MonitoredDesktop, ShowState, WindowIcon, WindowOrder, WindowOrderBody,
@@ -29,12 +31,13 @@ use ironrdp_server::{
     WindowingOrdersStatus,
 };
 use ironrdp_svc::ChannelFlags;
+use objc2_core_graphics::CGEventFlags;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::time::Instant;
 use tracing::{debug, info, trace, warn};
 
 use crate::config::{Config, Publication};
-use crate::keymap::mac_keycode;
+use crate::keymap::{KeyboardLayout, PressedKeys, mac_keycode};
 use crate::native::{self, Bounds, Button, Capture, InputEvent, NativeWindow, Permissions, WindowAction};
 use crate::server::GfxHandler;
 use crate::test_pattern::{self, TestPattern};
@@ -77,6 +80,10 @@ pub(crate) enum ControllerEvent {
         handle: GfxServerHandle,
         pointer: Option<watch::Sender<Option<RGBAPointer>>>,
         deadline: Instant,
+    },
+    KeyboardLayout {
+        generation: u64,
+        klid: u32,
     },
     Keyboard(KeyboardEvent),
     Mouse(MouseEvent, Instant),
@@ -158,48 +165,6 @@ struct GraphicsWrite {
 
 type PendingCapture = Pin<Box<dyn Future<Output = anyhow::Result<Vec<Capture>>>>>;
 
-#[derive(Default)]
-struct PressedKeys {
-    physical: BTreeSet<u16>,
-    // Quartz posts all Unicode input on the same virtual key.
-    unicode_release: Option<InputEvent>,
-}
-
-impl PressedKeys {
-    fn record(&mut self, event: InputEvent) {
-        match event {
-            InputEvent::Key { keycode, pressed: true } => {
-                self.physical.insert(keycode);
-            }
-            InputEvent::Key {
-                keycode,
-                pressed: false,
-            } => {
-                self.physical.remove(&keycode);
-            }
-            InputEvent::Unicode { units, len, pressed } => {
-                self.unicode_release = pressed.then_some(InputEvent::Unicode {
-                    units,
-                    len,
-                    pressed: false,
-                });
-            }
-            _ => {}
-        }
-    }
-
-    fn release_events(&self) -> impl Iterator<Item = InputEvent> + '_ {
-        self.physical
-            .iter()
-            .copied()
-            .map(|keycode| InputEvent::Key {
-                keycode,
-                pressed: false,
-            })
-            .chain(self.unicode_release)
-    }
-}
-
 struct Click {
     window: u32,
     button: Button,
@@ -226,12 +191,13 @@ pub(crate) struct InputState {
 
 impl Drop for InputState {
     fn drop(&mut self) {
-        let mut flags = objc2_core_graphics::CGEventFlags::from_bits_retain(u64::MAX);
+        let mut flags = CGEventFlags::from_bits_retain(u64::MAX);
         for release in mouse_button_release_events(self.pressed_buttons, self.pointer)
             .into_iter()
             .chain(self.pressed_keys.release_events())
         {
-            if let Err(error) = native::post_input(release, &mut self.pressed_buttons, 1, Some(&mut flags)) {
+            let modifiers = self.pressed_keys.command_flags(release, None);
+            if let Err(error) = native::post_input(release, &mut self.pressed_buttons, 1, modifiers, Some(&mut flags)) {
                 warn!(%error, "Could not release held input");
             }
         }
@@ -274,7 +240,10 @@ impl InputState {
                 };
                 InputEvent::Unicode { units, len, pressed }
             }
-            KeyboardEvent::Synchronize(_) => return None,
+            KeyboardEvent::Synchronize(flags) => {
+                self.pressed_keys.caps_lock = flags.contains(SynchronizeFlags::CAPS_LOCK);
+                return None;
+            }
         };
         if matches!(
             input,
@@ -337,18 +306,43 @@ impl InputState {
     }
 
     pub(crate) fn post(&mut self, input: InputEvent) {
+        self.post_target(input, None);
+    }
+
+    fn post_target(&mut self, input: InputEvent, shortcut_target: Option<&str>) {
+        let flags = self.pressed_keys.command_flags(input, shortcut_target);
+        self.inject(input, flags);
+    }
+
+    fn post_text(&mut self, text: &str) {
+        // Pair each translated press immediately; the client's physical release has no held key to release.
+        for ch in text.chars() {
+            let mut units = [0; 2];
+            let len = ch.encode_utf16(&mut units).len();
+            for pressed in [true, false] {
+                if !self.inject(InputEvent::Unicode { units, len, pressed }, Some(CGEventFlags::empty())) {
+                    return;
+                }
+            }
+        }
+    }
+
+    fn inject(&mut self, input: InputEvent, flags: Option<CGEventFlags>) -> bool {
         let count = match (&self.click, input) {
             (Some(click), InputEvent::Button { button, .. }) if click.button == button => click.count,
             _ => 1,
         };
-        if let Err(error) = native::post_input(input, &mut self.pressed_buttons, count, None) {
+        if let Err(error) = native::post_input(input, &mut self.pressed_buttons, count, flags, None) {
             self.click = None;
             if !self.reported_missing_input {
                 warn!(%error, "Input injection failed");
                 self.reported_missing_input = true;
             }
+            false
         } else {
-            self.pressed_keys.record(input);
+            self.pressed_keys
+                .record(input, flags.is_some_and(|f| f.contains(CGEventFlags::MaskCommand)));
+            true
         }
     }
 }
@@ -368,6 +362,7 @@ pub(crate) struct Controller {
     graphics_permit: Arc<Semaphore>,
     pending_graphics: Option<GraphicsWrite>,
     pending_capture: Option<PendingCapture>,
+    window_stream: Option<Arc<native::WindowStream>>,
     frame_ack_deadline: Option<Instant>,
     next_capture: Option<u32>,
     startup_deadline: Option<Instant>,
@@ -385,6 +380,7 @@ pub(crate) struct Controller {
     had_window: bool,
     grace_deadline: Option<Instant>,
     input: InputState,
+    keyboard_layout: Option<KeyboardLayout>,
     feedback_until: Instant,
     poll_count: u32,
     desktop_size: (u16, u16),
@@ -407,6 +403,7 @@ impl Controller {
             graphics_permit: Arc::new(Semaphore::new(1)),
             pending_graphics: None,
             pending_capture: None,
+            window_stream: None,
             frame_ack_deadline: None,
             next_capture: None,
             startup_deadline: None,
@@ -421,6 +418,7 @@ impl Controller {
             had_window: false,
             grace_deadline: None,
             input: InputState::default(),
+            keyboard_layout: None,
             feedback_until: Instant::now(),
             poll_count: 0,
             desktop_size: native::main_display_size(),
@@ -430,16 +428,18 @@ impl Controller {
     pub(crate) async fn run(
         mut self,
         mut rx: mpsc::Receiver<ControllerEvent>,
-        ended: watch::Receiver<Option<ConnectionEnd>>,
+        mut ended: watch::Receiver<Option<ConnectionEnd>>,
     ) {
         enum Work {
             Event(ControllerEvent),
             Poll { motion: bool },
             Captured(anyhow::Result<Vec<Capture>>),
+            CheckStream,
         }
 
         let mut next_regular = Instant::now();
         let mut next_motion = next_regular;
+        let mut next_stream_check = next_regular;
         loop {
             let interactive = Instant::now() < self.feedback_until
                 || self.input.pressed_buttons & Button::Left.bit() != 0
@@ -457,6 +457,10 @@ impl Controller {
             // Keep dispatching input during ScreenCaptureKit discovery, without overlapping snapshots.
             let capturing = self.pending_capture.is_some();
             let work = tokio::select! {
+                Ok(()) = ended.changed() => Work::CheckStream,
+                _ = tokio::time::sleep_until(next_stream_check), if capturing && self.window_stream.is_some() => {
+                    Work::CheckStream
+                }
                 event = rx.recv() => match event {
                     Some(event) => Work::Event(event),
                     None => return,
@@ -494,6 +498,12 @@ impl Controller {
                 continue;
             }
             match work {
+                Work::CheckStream => {
+                    next_stream_check = Instant::now() + POLL_INTERVAL;
+                    if self.window_stream.is_some() && self.check_console() {
+                        self.update_stream(|pid| native::is_active(pid) && Permissions::query().screen_capture);
+                    }
+                }
                 Work::Event(event) => self.handle(event).await,
                 Work::Poll { motion } => self.poll(motion).await,
                 Work::Captured(result) => {
@@ -540,6 +550,7 @@ impl Controller {
                     self.pointer = pointer;
                     self.pending_graphics = None;
                     self.pending_capture = None;
+                    self.window_stream = None;
                     self.frame_ack_deadline = None;
                     self.next_capture = None;
                     self.startup_deadline = Some(deadline);
@@ -550,7 +561,20 @@ impl Controller {
                     }
                 }
             }
-            ControllerEvent::Keyboard(event) if self.desktop_hooked => {
+            ControllerEvent::KeyboardLayout { generation, klid } => {
+                self.adopt(generation);
+                if generation == self.generation {
+                    self.keyboard_layout = KeyboardLayout::resolve(klid);
+                    debug!(
+                        klid,
+                        translated = self.keyboard_layout.is_some(),
+                        "Received client keyboard layout"
+                    );
+                }
+            }
+            ControllerEvent::Keyboard(event)
+                if self.desktop_hooked || matches!(event, KeyboardEvent::Synchronize(_)) =>
+            {
                 self.on_keyboard(event);
                 self.feedback_until = Instant::now() + POLL_INTERVAL;
             }
@@ -596,6 +620,7 @@ impl Controller {
 
     fn reset_connection(&mut self) {
         self.input = InputState::default();
+        self.keyboard_layout = None;
         self.feedback_until = Instant::now();
         self.client_status = None;
         self.pending_executes.clear();
@@ -604,6 +629,7 @@ impl Controller {
         self.pointer = None;
         self.pending_graphics = None;
         self.pending_capture = None;
+        self.window_stream = None;
         self.frame_ack_deadline = None;
         self.next_capture = None;
         self.startup_deadline = None;
@@ -911,11 +937,18 @@ impl Controller {
             pattern.on_key(input);
             return;
         }
-        if !self.apps.keys().any(|pid| native::is_active(*pid)) {
+        let Some((&pid, app)) = self.apps.iter().find(|(pid, _)| native::is_active(**pid)) else {
             debug!("Ignoring keyboard input without a focused published application");
             return;
+        };
+        if let Some(layout) = &mut self.keyboard_layout
+            && let Some(text) = layout.translate(&self.input.pressed_keys, pid, input)
+        {
+            self.input.post_text(&text);
+            return;
         }
-        self.input.post(input);
+        self.input
+            .post_target(input, self.config.windows_shortcuts.then_some(app.bundle_id.as_str()));
     }
 
     fn on_mouse(&mut self, event: MouseEvent, received: Instant) {
@@ -979,7 +1012,11 @@ impl Controller {
                 }
             }
         }
-        self.input.post(input);
+        let shortcut_target = target
+            .filter(|_| self.config.windows_shortcuts)
+            .and_then(|(_, pid, _)| self.apps.get(&pid))
+            .map(|app| app.bundle_id.as_str());
+        self.input.post_target(input, shortcut_target);
     }
 
     fn update_pointer(&self, sample: impl FnOnce(i32, u16, u16) -> Option<RGBAPointer>) {
@@ -1081,6 +1118,9 @@ impl Controller {
         }
         self.startup_deadline = None;
         if self.events.is_none() || !self.graphics_writable(Instant::now()) {
+            if self.window_stream.is_some() {
+                self.update_stream(|pid| native::is_active(pid) && Permissions::query().screen_capture);
+            }
             return;
         }
 
@@ -1101,7 +1141,8 @@ impl Controller {
                     .get(&window.id)
                     .is_some_and(|old| old.native.pid == window.pid && !old.native.is_popup())
         });
-        let can_position = !current.is_empty() && Permissions::query().accessibility;
+        let permissions = (!current.is_empty()).then(Permissions::query);
+        let can_position = permissions.is_some_and(|permissions| permissions.accessibility);
         if can_position {
             for pid in pids {
                 if let Err(error) = native::reconcile_windows(pid, &mut current) {
@@ -1133,6 +1174,9 @@ impl Controller {
 
         let deadline = Instant::now() + WRITE_TIMEOUT;
         let orders = self.window_orders(&current);
+        self.update_stream(|pid| {
+            permissions.is_some_and(|permissions| permissions.screen_capture) && native::is_active(pid)
+        });
         // Surface deletions must precede the corresponding RAIL deletions.
         let deleting = orders.iter().any(|order| {
             matches!(
@@ -1451,6 +1495,23 @@ impl Controller {
             .is_some_and(|gfx| gfx.lock().expect("graphics pipeline lock poisoned").is_ready())
     }
 
+    fn update_stream(&mut self, allowed: impl FnOnce(i32) -> bool) {
+        let interacting = Instant::now() < self.feedback_until || self.input.pressed_buttons & Button::Left.bit() != 0;
+        let target = self
+            .rail_window(self.active_window)
+            .filter(|window| interacting && window.needs_capture(&self.input))
+            .map(|window| &window.native)
+            .filter(|window| allowed(window.pid))
+            .map(|window| (window.id, window.pid, window.bounds));
+        match target {
+            None => self.window_stream = None,
+            Some(target) if !self.window_stream.as_ref().is_some_and(|stream| stream.matches(target)) => {
+                self.window_stream = Some(native::WindowStream::new(target));
+            }
+            Some(_) => {}
+        }
+    }
+
     fn update_pixels(&mut self) {
         let targets: Vec<_> = self
             .windows
@@ -1462,7 +1523,8 @@ impl Controller {
         if targets.is_empty() {
             self.finish_capture(Instant::now(), Ok(Vec::new()));
         } else {
-            self.pending_capture = Some(Box::pin(native::capture_windows(targets)));
+            let stream = self.window_stream.as_ref().map(Arc::downgrade).unwrap_or_default();
+            self.pending_capture = Some(Box::pin(native::capture_windows(targets, stream)));
         }
     }
 
@@ -1633,6 +1695,7 @@ impl Controller {
         }
         // Continually changing upper rows must not starve the rest of a large window.
         let start = window.next_strip;
+        let mut packed = Vec::new();
         for strip in (start..strips).chain(0..start) {
             if window.preview.is_some() && window.valid[strip] {
                 break;
@@ -1640,27 +1703,60 @@ impl Controller {
             let row_start = strip * rows_per_strip;
             let row_end = (row_start + rows_per_strip).min(height_rows);
             let range = row_start * row..row_end * row;
-            if window.valid[strip] && window.sent[range.clone()] == capture.bgrx[range.clone()] {
+            let pixels = &capture.bgrx[range.clone()];
+            let sent = &mut window.sent[range];
+            if window.valid[strip] && sent == pixels {
                 continue;
             }
             if *remaining == 0 || gfx.should_backpressure() {
                 break;
             }
-            let region = ExclusiveRectangle {
-                left: 0,
-                top: u16::try_from(row_start).unwrap_or(u16::MAX),
-                right: width,
-                bottom: u16::try_from(row_end).unwrap_or(u16::MAX),
+            let w = usize::from(width);
+            let h = row_end - row_start;
+            let rects = if window.valid[strip] {
+                find_different_rects_sub::<4>(sent, row, w, h, pixels, row, w, h, 0, 0)
+            } else {
+                Vec::new()
             };
-            if let Err(error) = gfx.try_send_uncompressed_region(surface, &capture.bgrx[range.clone()], region, 0) {
-                debug!(?error, "Window update deferred");
-                break;
+            // Send a strip in one frame if its individual edits would exhaust the acknowledgement window.
+            // Otherwise a busy left edge could indefinitely starve updates on the right.
+            let slots = match gfx.max_frames_in_flight() {
+                0 => *remaining,
+                limit => (*remaining).min(limit.saturating_sub(gfx.frames_in_flight())),
+            };
+            let whole = [Rect::new(0, 0, w, h)];
+            let rects = if rects.is_empty() || usize::try_from(slots).expect("bounded frame count") < rects.len() {
+                &whole[..]
+            } else {
+                &rects
+            };
+            for rect in rects {
+                let region = ExclusiveRectangle {
+                    left: u16::try_from(rect.x).expect("tile inside window"),
+                    top: u16::try_from(row_start + rect.y).expect("tile inside window"),
+                    right: u16::try_from(rect.x + rect.width).expect("tile inside window"),
+                    bottom: u16::try_from(row_start + rect.y + rect.height).expect("tile inside window"),
+                };
+                let rows = &pixels[rect.y * row..(rect.y + rect.height) * row];
+                let data = if rect.width == w {
+                    rows
+                } else {
+                    packed.clear();
+                    for line in rows.chunks_exact(row) {
+                        packed.extend_from_slice(&line[rect.x * 4..(rect.x + rect.width) * 4]);
+                    }
+                    &packed
+                };
+                if let Err(error) = gfx.try_send_uncompressed_region(surface, data, region, 0) {
+                    debug!(?error, "Window update deferred");
+                    return;
+                }
+                *remaining -= 1;
+                trace!(window = capture.id, strip, bytes = data.len(), "Sent window region");
             }
-            window.sent[range.clone()].copy_from_slice(&capture.bgrx[range]);
+            sent.copy_from_slice(pixels);
             window.valid[strip] = true;
             window.next_strip = (strip + 1) % strips;
-            *remaining -= 1;
-            trace!(window = capture.id, strip, "Sent window strip");
         }
 
         // The replacement fills top to bottom, so its last strip completes the image.
@@ -1791,10 +1887,41 @@ mod tests {
             username: String::new(),
             password: String::new(),
             desktop: None,
+            windows_shortcuts: false,
+            client_keyboard_layout: false,
             clipboard_text: false,
+            clipboard_rich: false,
+            clipboard_files: false,
             publications: BTreeMap::new(),
         };
         Controller::new(Arc::new(config), mpsc::channel(1).0, || true)
+    }
+
+    // oracle: mutant a reconnect inherits a previous client's layout or loses early Caps Lock synchronization
+    #[tokio::test]
+    async fn keyboard_layout_and_caps_lock_belong_to_one_connection() {
+        let mut controller = controller();
+        let layout = || ControllerEvent::KeyboardLayout {
+            generation: 1,
+            klid: 0x0407,
+        };
+        controller.handle(layout()).await;
+        controller
+            .handle(ControllerEvent::Keyboard(KeyboardEvent::Synchronize(
+                SynchronizeFlags::CAPS_LOCK,
+            )))
+            .await;
+        let y = InputEvent::Key {
+            keycode: 0x10,
+            pressed: true,
+        };
+        let keys = &controller.input.pressed_keys;
+        let german = controller.keyboard_layout.as_mut().unwrap();
+        assert_eq!(german.translate(keys, 42, y).as_deref(), Some("Z"));
+        controller.adopt(2);
+        controller.handle(layout()).await;
+        assert!(controller.keyboard_layout.is_none());
+        assert!(!controller.input.pressed_keys.caps_lock);
     }
 
     // oracle: spec MS-RDPBCGR §2.2.8.1.2.2.1 Fast-Path Keyboard Event (Pause sequence)
@@ -2030,6 +2157,50 @@ mod tests {
         }
         controller.gfx = Some(Arc::new(std::sync::Mutex::new(gfx)));
         (controller, client, rx)
+    }
+
+    // oracle: mutant a stream follows a reused window number or continues after a focus change
+    #[test]
+    fn window_stream_is_scoped_to_the_interacting_window() {
+        let mut controller = controller();
+        let mut active = window(42, 0);
+        controller.window_orders(&[active.clone(), window(43, 0)]);
+        controller.update_stream(|_| true);
+        assert!(controller.window_stream.is_none());
+        controller.feedback_until = Instant::now() + Duration::from_secs(1);
+        controller.update_stream(|_| true);
+        let first = Arc::downgrade(controller.window_stream.as_ref().unwrap());
+        assert!(first.upgrade().unwrap().matches((42, active.pid, active.bounds)));
+        active.bounds.width += 1;
+        controller.window_orders(&[active.clone()]);
+        controller.update_stream(|_| true);
+        assert!(first.upgrade().is_none());
+        let resized = Arc::downgrade(controller.window_stream.as_ref().unwrap());
+        active.pid += 1;
+        controller.window_orders(&[active]);
+        controller.update_stream(|_| true);
+        assert!(resized.upgrade().is_none());
+        assert!(controller.window_stream.is_some());
+        controller.update_stream(|_| false);
+        assert!(controller.window_stream.is_none());
+    }
+
+    // oracle: mutant without incoming input, a stalled screenshot delays stream shutdown until timeout
+    #[tokio::test]
+    async fn disconnect_cancels_a_stalled_capture_without_waiting_for_input() {
+        let (mut controller, _client, _output) = connected_controller();
+        let (_tx, rx) = mpsc::channel(1);
+        let (end, ended) = watch::channel(None);
+        let (guard, dropped) = oneshot::channel::<()>();
+        controller.pending_capture = Some(Box::pin(async move {
+            let _guard = guard;
+            core::future::pending().await
+        }));
+        end.send_replace(Some(ConnectionEnd::Disconnected(controller.generation)));
+        tokio::select! {
+            _ = controller.run(rx, ended) => panic!("controller stopped"),
+            result = tokio::time::timeout(Duration::from_secs(1), dropped) => assert!(matches!(result, Ok(Err(_)))),
+        }
     }
 
     // oracle: mutant a console switch during capture sends the previous desktop's pixels
@@ -2830,6 +3001,42 @@ mod tests {
         assert_eq!(gfx.lock().unwrap().surface_ids().count(), 0);
     }
 
+    // oracle: mutant a caret repaint sends the entire window width or misses the clipped right edge.
+    #[test]
+    fn isolated_edits_leave_the_unchanged_middle_of_the_window_alone() {
+        let (mut controller, mut client, mut rx) = connected_controller();
+        controller.window_orders(&[window(42, 0)]);
+        let gfx = controller.gfx.clone().unwrap();
+        let mut pixels = vec![0; 513 * 7 * 4];
+        let mut paint = |pixels: &[u8]| {
+            let capture = Capture {
+                id: 42,
+                width: 513,
+                height: 7,
+                bgrx: pixels.to_vec(),
+            };
+            controller.finish_capture(Instant::now(), Ok(vec![capture]));
+            deliver_graphics(&mut client, &gfx, rx.try_recv().unwrap());
+            client.drain_window_updates()
+        };
+        let _ = paint(&pixels);
+        pixels[..4].copy_from_slice(&[1, 2, 3, 0]);
+        pixels.last_chunk_mut::<4>().unwrap().copy_from_slice(&[4, 5, 6, 0]);
+        let updates = paint(&pixels);
+        assert!(updates.iter().all(|u| u.region.right <= 256 || u.region.left > 256));
+        let left = updates.iter().find(|u| u.region.left == 0).unwrap();
+        assert_eq!(left.data[..4], [3, 2, 1, 255]);
+        let right = updates.iter().find(|u| u.region.right == 513).unwrap();
+        assert_eq!(right.data.last_chunk::<4>().unwrap(), &[6, 5, 4, 255]);
+
+        // A single available frame must still deliver both edits before the next capture.
+        gfx.lock().unwrap().set_max_frames_in_flight(1);
+        pixels.fill(0);
+        let updates = paint(&pixels);
+        let update = updates.last().unwrap();
+        assert_eq!(update.data, [0, 0, 0, 255].repeat(513 * 7));
+    }
+
     // oracle: mutant a changing first strip starves the bottom rows or the other window
     #[test]
     fn busy_windows_repaint_to_the_last_row_one_frame_at_a_time() {
@@ -2851,7 +3058,7 @@ mod tests {
             deliver_graphics(&mut client, &gfx, rx.try_recv().unwrap());
         }
         // A newly mapped surface can include blank rows in its first compositor update.
-        let windows: BTreeSet<_> = client
+        let windows: std::collections::BTreeSet<_> = client
             .drain_window_updates()
             .into_iter()
             .filter(|update| update.region.bottom == 61 && update.data[update.data.len() - 4] != 0)
@@ -2995,19 +3202,22 @@ mod tests {
     #[test]
     fn disconnect_releases_held_unicode_and_physical_keys() {
         let mut pressed = PressedKeys::default();
-        pressed.record(InputEvent::Key {
-            keycode: 0x38,
-            pressed: true,
-        });
+        pressed.record(
+            InputEvent::Key {
+                keycode: 0x38,
+                pressed: true,
+            },
+            false,
+        );
         let unicode = |pressed| InputEvent::Unicode {
             units: [0xD83E, 0xDDEA],
             len: 2,
             pressed,
         };
-        pressed.record(unicode(true));
+        pressed.record(unicode(true), false);
         assert!(pressed.release_events().any(|event| event == unicode(false)));
 
-        pressed.record(unicode(false));
+        pressed.record(unicode(false), false);
         assert_eq!(
             pressed.release_events().collect::<Vec<_>>(),
             vec![InputEvent::Key {

@@ -12,13 +12,20 @@ pub(crate) const TEST_PATTERN_ALIAS: &str = "test-pattern";
 
 pub(crate) const HELP: &str = "\
 USAGE:
-  ironrdp-macos-server --cert <PEM> --key <PEM> [--bind <ADDR>] [--credentials-file <PATH>] [--clipboard-text]
-                       (--desktop [--native-pixels] [--show-cursor] | [--publish <ALIAS>=<BUNDLE ID>]... [--publish-test-pattern])
+  ironrdp-macos-server --cert <PEM> --key <PEM> [--bind <ADDR>] [--credentials-file <PATH>]
+                       [--clipboard-text] [--clipboard-rich] [--clipboard-files]
+                       (--desktop [--native-pixels] [--show-cursor] |
+                        [--publish <ALIAS>=<BUNDLE ID>]... [--publish-test-pattern] [--windows-shortcuts] [--client-keyboard-layout])
   ironrdp-macos-server --check-permissions
 
 Publish at least one alias or use --desktop to share and control the entire main display.
 Use --native-pixels for backing pixels instead of points and --show-cursor to capture the Mac pointer.
---clipboard-text shares plain text with the entire logged-in session, including unpublished apps.
+For RemoteApp, --windows-shortcuts maps common Ctrl shortcuts and Ctrl+click to Command outside known terminals.
+--client-keyboard-layout translates typing with an installed Mac layout matching the RemoteApp client's layout.
+Clipboard sharing covers the entire logged-in session, including unpublished apps.
+--clipboard-text shares plain text.
+--clipboard-rich shares text, HTML, RTF and images.
+--clipboard-files independently enables on-demand file and folder transfers.
 Without --credentials-file, credentials come from the IRONRDP_MACOS_USERNAME and IRONRDP_MACOS_PASSWORD environment
 variables. A credentials file holds the username and password on its first two lines and must be private to its owner.
 The listener defaults to 127.0.0.1:3389.
@@ -50,7 +57,11 @@ pub(crate) struct Config {
     pub(crate) username: String,
     pub(crate) password: String,
     pub(crate) desktop: Option<DesktopOptions>,
+    pub(crate) windows_shortcuts: bool,
+    pub(crate) client_keyboard_layout: bool,
     pub(crate) clipboard_text: bool,
+    pub(crate) clipboard_rich: bool,
+    pub(crate) clipboard_files: bool,
     /// Keyed by lowercase alias.
     pub(crate) publications: BTreeMap<String, Publication>,
 }
@@ -74,7 +85,14 @@ fn parse_args(mut args: pico_args::Arguments) -> anyhow::Result<Action> {
     let key: PathBuf = args.value_from_str("--key").context("--key is required")?;
 
     let desktop = args.contains("--desktop");
+    let windows_shortcuts = args.contains("--windows-shortcuts");
+    let client_keyboard_layout = args.contains("--client-keyboard-layout");
+    if desktop && (windows_shortcuts || client_keyboard_layout) {
+        bail!("--windows-shortcuts and --client-keyboard-layout cannot be used with --desktop");
+    }
     let clipboard_text = args.contains("--clipboard-text");
+    let clipboard_rich = args.contains("--clipboard-rich");
+    let clipboard_files = args.contains("--clipboard-files");
     let options = DesktopOptions {
         native_pixels: args.contains("--native-pixels"),
         show_cursor: args.contains("--show-cursor"),
@@ -131,7 +149,11 @@ fn parse_args(mut args: pico_args::Arguments) -> anyhow::Result<Action> {
         username,
         password,
         desktop: desktop.then_some(options),
+        windows_shortcuts,
+        client_keyboard_layout,
         clipboard_text,
+        clipboard_rich,
+        clipboard_files,
         publications,
     }))
 }
@@ -155,6 +177,38 @@ fn read_credentials(path: &std::path::Path) -> anyhow::Result<(String, String)> 
 mod tests {
     use super::*;
 
+    // oracle: mutant the RemoteApp input options default on or enable each other
+    #[test]
+    fn remote_app_keyboard_options_are_independent_opt_ins() {
+        use std::io::Write as _;
+
+        let mut credentials = tempfile::NamedTempFile::new_in(".").unwrap();
+        writeln!(credentials, "user\npassword").unwrap();
+        let options = |flags: &[&str]| {
+            let args = [
+                "--cert",
+                "cert.pem",
+                "--key",
+                "key.pem",
+                "--credentials-file",
+                credentials.path().to_str().unwrap(),
+                "--publish",
+                "editor=com.apple.TextEdit",
+            ]
+            .into_iter()
+            .chain(flags.iter().copied())
+            .map(Into::into)
+            .collect();
+            let Action::Serve(config) = parse_args(pico_args::Arguments::from_vec(args)).unwrap() else {
+                panic!("expected a RemoteApp server");
+            };
+            (config.windows_shortcuts, config.client_keyboard_layout)
+        };
+        assert_eq!(options(&[]), (false, false));
+        assert_eq!(options(&["--windows-shortcuts"]), (true, false));
+        assert_eq!(options(&["--client-keyboard-layout"]), (false, true));
+    }
+
     // oracle: mutant an empty publication list or a mixed command silently shares the desktop
     #[test]
     fn desktop_requires_explicit_exclusive_selection() {
@@ -171,6 +225,8 @@ mod tests {
         };
         reject(&[]);
         reject(&["--desktop", "--publish-test-pattern"]);
+        reject(&["--desktop", "--windows-shortcuts"]);
+        reject(&["--desktop", "--client-keyboard-layout"]);
         reject(&["--publish", "editor=com.apple.TextEdit", "--desktop"]);
         reject(&["--publish-test-pattern", "--native-pixels"]);
         reject(&["--publish-test-pattern", "--show-cursor"]);

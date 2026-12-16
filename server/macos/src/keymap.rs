@@ -4,6 +4,128 @@
 //!
 //! [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/
 
+use std::collections::BTreeMap;
+
+use objc2_core_graphics::CGEventFlags;
+
+use crate::native::{Button, InputEvent};
+
+#[path = "keyboard_layout.rs"]
+mod layout;
+
+pub(crate) use layout::KeyboardLayout;
+
+#[derive(Default)]
+pub(crate) struct PressedKeys {
+    // Keep the first press's Control-to-Command decision through repeats and release.
+    physical: BTreeMap<u16, bool>,
+    command_click: bool,
+    pub(crate) caps_lock: bool,
+    // Quartz posts all Unicode input on the same virtual key.
+    unicode_release: Option<InputEvent>,
+}
+
+impl PressedKeys {
+    fn held(&self, left: u16, right: u16) -> bool {
+        self.physical.contains_key(&left) || self.physical.contains_key(&right)
+    }
+
+    fn command(&self, event: InputEvent, target: Option<&str>) -> bool {
+        match event {
+            InputEvent::Key { keycode, pressed } => {
+                if let Some(&command) = self.physical.get(&keycode) {
+                    return command;
+                }
+                // C, V, X, A, Z, S, F, N, T, W, O, P, R, G and comma.
+                const SHORTCUTS: &[u16] = &[
+                    0x08, 0x09, 0x07, 0x00, 0x06, 0x01, 0x03, 0x2D, 0x11, 0x0D, 0x1F, 0x23, 0x0F, 0x05, 0x2B,
+                ];
+                if !pressed || !SHORTCUTS.contains(&keycode) {
+                    return false;
+                }
+            }
+            InputEvent::Button {
+                button: Button::Left,
+                pressed: true,
+                ..
+            } => {}
+            InputEvent::Button {
+                button: Button::Left, ..
+            }
+            | InputEvent::Move { .. } => return self.command_click,
+            _ => return false,
+        }
+        self.held(0x3B, 0x3E)
+            && !self.held(0x37, 0x36)
+            && !self.held(0x3A, 0x3D)
+            && target.is_some_and(|bundle| !terminal(bundle))
+    }
+
+    pub(crate) fn command_flags(&self, event: InputEvent, target: Option<&str>) -> Option<CGEventFlags> {
+        if !self.command(event, target) {
+            return None;
+        }
+        // Include NX_DEVICELCMDKEYMASK for applications that inspect the side-specific flags.
+        let mut flags = CGEventFlags::MaskCommand | CGEventFlags::from_bits_retain(0x08);
+        flags.set(CGEventFlags::MaskShift, self.held(0x38, 0x3C));
+        Some(flags)
+    }
+
+    pub(crate) fn record(&mut self, event: InputEvent, command: bool) {
+        match event {
+            InputEvent::Key { keycode, pressed: true } => {
+                if self.physical.insert(keycode, command).is_none() && keycode == 0x39 {
+                    self.caps_lock = !self.caps_lock;
+                }
+            }
+            InputEvent::Key {
+                keycode,
+                pressed: false,
+            } => {
+                self.physical.remove(&keycode);
+            }
+            InputEvent::Unicode { units, len, pressed } => {
+                self.unicode_release = pressed.then_some(InputEvent::Unicode {
+                    units,
+                    len,
+                    pressed: false,
+                });
+            }
+            InputEvent::Button {
+                button: Button::Left,
+                pressed,
+                ..
+            } => self.command_click = pressed && command,
+            _ => {}
+        }
+    }
+
+    pub(crate) fn release_events(&self) -> impl Iterator<Item = InputEvent> + '_ {
+        self.physical
+            .keys()
+            .copied()
+            .map(|keycode| InputEvent::Key {
+                keycode,
+                pressed: false,
+            })
+            .chain(self.unicode_release)
+    }
+}
+
+fn terminal(bundle: &str) -> bool {
+    [
+        "com.apple.Terminal",
+        "com.googlecode.iterm2",
+        "io.alacritty",
+        "net.kovidgoyal.kitty",
+        "com.github.wez.wezterm",
+        "com.mitchellh.ghostty",
+        "dev.warp.Warp-Stable",
+    ]
+    .iter()
+    .any(|id| bundle.eq_ignore_ascii_case(id))
+}
+
 /// Returns the macOS virtual key code for a scancode, or `None` for a key without a macOS equivalent.
 pub(crate) fn mac_keycode(code: u8, extended: bool) -> Option<u16> {
     if extended {
@@ -114,4 +236,105 @@ pub(crate) fn mac_keycode(code: u8, extended: bool) -> Option<u16> {
         0x58 => 0x6F, // F12
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(keycode: u16, pressed: bool) -> InputEvent {
+        InputEvent::Key { keycode, pressed }
+    }
+
+    // oracle: reference mamoreau-devolutions/macrdp@d9255660d822:src/input.rs
+    #[test]
+    fn copy_releases_as_command_even_when_control_was_released_first() {
+        let mut keys = PressedKeys::default();
+        keys.record(key(0x3B, true), false);
+        let copy = key(0x08, true);
+        assert!(keys.command(copy, Some("com.apple.TextEdit")));
+        keys.record(copy, true);
+        keys.record(key(0x3B, false), false);
+        assert!(keys.command(key(0x08, false), None));
+    }
+
+    // oracle: reference mamoreau-devolutions/macrdp@d9255660d822:src/input.rs
+    #[test]
+    fn control_stays_control_in_terminals_and_outside_the_shortcut_list() {
+        let mut keys = PressedKeys::default();
+        keys.record(key(0x3E, true), false);
+        let copy = key(0x08, true);
+        let editor = Some("com.apple.TextEdit");
+        assert!(!keys.command(copy, None));
+        assert!(!keys.command(copy, Some("com.apple.Terminal")));
+        assert!(!keys.command(copy, Some("com.googlecode.iterm2")));
+        assert!(!keys.command(key(0x0C, true), editor));
+        assert!(!keys.command(key(0x7B, true), editor));
+        keys.record(key(0x38, true), false);
+        let redo = keys.command_flags(key(0x06, true), editor).unwrap();
+        assert!(redo.contains(CGEventFlags::MaskCommand | CGEventFlags::MaskShift));
+        assert!(!redo.contains(CGEventFlags::MaskControl));
+        keys.record(key(0x3D, true), false);
+        assert!(!keys.command(copy, editor));
+    }
+
+    // oracle: reference mamoreau-devolutions/macrdp@d9255660d822:src/input.rs
+    #[test]
+    fn command_click_follows_the_original_target_through_drag_and_release() {
+        let mut keys = PressedKeys::default();
+        keys.record(key(0x3B, true), false);
+        let left = |pressed| InputEvent::Button {
+            x: 3.0,
+            y: 4.0,
+            button: Button::Left,
+            pressed,
+        };
+        let terminal = Some("com.apple.Terminal");
+        assert!(!keys.command(left(true), terminal));
+        assert!(keys.command(left(true), Some("com.apple.Safari")));
+        keys.record(left(true), true);
+        keys.record(key(0x3B, false), false);
+        let motion = InputEvent::Move { x: 5.0, y: 4.0 };
+        assert!(keys.command(motion, terminal));
+        assert!(keys.command(left(false), None));
+        keys.record(left(false), true);
+        assert!(!keys.command(motion, None));
+    }
+
+    // oracle: reference Apple U.S. input source, Option+E followed by E
+    #[test]
+    fn client_layout_composes_dead_keys_without_translating_shortcuts() {
+        let mut layout = KeyboardLayout::resolve(0x0409).expect("built-in U.S. keyboard layout");
+        let mut keys = PressedKeys::default();
+        let e = key(0x0E, true);
+        keys.record(key(0x3A, true), false);
+        assert_eq!(layout.translate(&keys, 42, e).as_deref(), Some(""));
+        keys.record(key(0x3A, false), false);
+        assert_eq!(layout.translate(&keys, 42, e).as_deref(), Some("\u{e9}"));
+        keys.record(key(0x3B, true), false);
+        assert_eq!(layout.translate(&keys, 42, e), None);
+        keys.record(key(0x3B, false), false);
+        keys.record(key(0x37, true), false);
+        assert_eq!(layout.translate(&keys, 42, e), None);
+    }
+
+    // oracle: reference French AZERTY keyboard, A in the US Q position and < to the left of W
+    #[test]
+    fn french_typing_uses_the_iso_key_order() {
+        let mut layout = KeyboardLayout::resolve(0x040C).expect("built-in French keyboard layout");
+        let mut keys = PressedKeys::default();
+        let mut press =
+            |keys: &PressedKeys, code| layout.translate(keys, 42, key(mac_keycode(code, false).unwrap(), true));
+        assert_eq!(press(&keys, 0x10).as_deref(), Some("a"));
+        assert_eq!(press(&keys, 0x56).as_deref(), Some("<"));
+        keys.record(key(0x3C, true), false);
+        assert_eq!(press(&keys, 0x10).as_deref(), Some("A"));
+    }
+
+    // oracle: mutant treating unsupported KLID variants as their base language's layout
+    #[test]
+    fn unsupported_variants_leave_keys_physical() {
+        assert!(KeyboardLayout::resolve(0x0001_0409).is_none());
+        assert!(KeyboardLayout::resolve(0).is_none());
+    }
 }
