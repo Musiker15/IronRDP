@@ -118,6 +118,53 @@ Earlier failures end the connection with other reasons:
 
 The table (`0x1809CEC00` to `0x1809CECB8`) maps `0x8453000N` to `(N << 8) | 0x0F` for `N` from 1 to `0x18` except 9, so `0x84530001` reads as 271, `0x84530002` as 527 and `0x84530018` as 6159.
 
+The session-terminated callback is slot 4 of the transport's DirectStream listener (vtable `0x180A79AA8`), after the one for an opened data channel (`0x1803FC420`).
+`DirectStreamSession::OnSessionTerminated` (`0x180533FE0`, slot 5 of the session callback vtable `0x180AACBE8`) calls it with the `HRESULT` and the extended error information.
+`DirectStreamStack::OnSessionTerminated` (`0x180527CF0`), run from a thread-pool callback (`0x18052B8F0`), calls that for the session whose call ID matches the stack's session-terminated event.
+The `HRESULT` does not come from the stack: `0x180527CF0` reads a call end code and subcode from the event and looks the pair up in a table (`0x1809CEA00` to `0x1809CEBF8`, entries of code, subcode, `HRESULT` and name).
+Code and subcode 0 give 0, and a pair that is not in the table gives `0x84530001` (`0x18052824A`).
+`DirectStreamExtendedErrorInfo::GetErrorMessage` (`0x1805403E0`) formats the entry's name as "%s Error code: 0x%x. [code: %u; subcode: %d]".
+
+| Code | Subcode | `HRESULT` | Name |
+| ---- | ------- | ------------ | ------------------------------------------- |
+| 403 | 0 | `0x84530002` | DirectStreamConnectionCanceledOnTimeout |
+| 403 | 10011 | `0x84530003` | DirectStreamConnectionTimeoutAfterAttach |
+| 408 | 0 | `0x84530018` | DirectStreamConversationEstablishmentFailed |
+| 408 | 3104 | `0x8453000C` | DirectStreamMediaOfferTimeout |
+| 408 | 10057 | `0x84530004` | DirectStreamConnectionTimeout |
+| 408 | 10325 | `0x84530004` | DirectStreamConnectionTimeout |
+| 410 | 0 | `0x84530005` | DirectStreamGeneralMediaError |
+| 410 | 3113 | `0x8453000D` | DirectStreamMediaConferenceCreationFailed |
+| 410 | 3806 | `0x84530006` | DirectStreamConnectionMediaError |
+| 410 | 3808 | `0x84530007` | DirectStreamMediaError |
+| 429 | 10110 | `0x84530008` | DirectStreamExceededMaxCallLifetime |
+| 430 | 10065 | `0x8453000E` | DirectStreamSignalingGatewayTimeout |
+| 430 | 10112 | `0x84530017` | DirectStreamSignalingSendFailed |
+| 430 | 10315 | `0x8453000F` | DirectStreamSignalingLocalError |
+| 430 | 10317 | `0x84530010` | DirectStreamSignalingNotFound |
+| 480 | 10037 | `0x84530011` | DirectStreamNoEndpointsRegistered |
+| 480 | 10076 | `0x84530012` | DirectStreamEndpointDeliveryFailed |
+| 487 | 0 | `0x84530013` | DirectStreamLocalUserInitiated |
+| 487 | 10004 | `0x84530014` | DirectStreamRequestTerminatedOnTimeout |
+| 496 | 4026 | `0x84530016` | DirectStreamDnsResolveFailure |
+| 500 | 70084 | `0x84530015` | DirectStreamServiceError |
+
+No pair gives `0x84530009` to `0x8453000B`.
+
+The stack is `DirectStream.dll`, a calling stack with its own Trouter client and call controller client.
+The addresses in this paragraph are in the copy Windows App 2.0.1750.0 ships (`msrdc\DirectStream.dll`); its strings contain no `0x8453000N` value.
+The call controller ends a call by posting to the call leg's `end` callback, the `end` link of the call invitation.
+The call leg's Trouter request handler (`0x1804C2330`) hands that callback to `0x1804B8720`, which reads the body through the schema of a `callEnd` object (`0x180499CA4`, `0x1804519AC`) with `reason`, `sender`, `code`, `subCode`, `phrase`, `result`, `resultCategories`, `additionalData`, `originalServicePayload`, `callQualityDiagnosticsInformation`, `acceptedElsewhereBy`, `unparkContent`, `applicationType` and `areaContent`.
+It reads `code` and `subCode` as numbers that start at 0, and `phrase` as a string.
+An `end` callback without a body takes code 603 and subcode 0 with the phrase `RemoteUserInitiated` (`0x1809210E0`), or code 0 in some call states (`0x180921110`); which states those are was not recovered.
+That the event `rdclientax.dll` reads carries these two numbers unchanged is inferred from the matching names and values; the stack's event objects were not traced.
+The stack also ends calls itself with the same object (`0x180499DE8`): a local reject (`0x1806581D0`) uses code 406 and subcode 3030 (`CallAlreadyExists`), and the table's timeout and media codes suggest more such local ends, which were not traced.
+Whether the conversation's `conversationEnd` callback ends the session too was not traced.
+
+A termination reaches `0x1803FC880` whether or not the data channel opened.
+The transport's connect state (offset 336 of the transport object) is 1 while connecting, 2 once the connect budget fired, and 3 once the data channel opened or the session ended; only state 2 keeps the termination from reporting a disconnect, since the budget already reported 527.
+So a call end after the data channel opened ends the connection with the mapped reason too, and a failure `HRESULT` turns auto-reconnect off.
+
 Whether `msrdc.exe` or the orchestration retries a failed connection without DirectStream was not checked.
 The IronRDP client falls back to the gateway whenever DirectStream fails to connect, which Windows App was not seen to do, unless that fallback is turned off (see [What IronRDP implements](#what-ironrdp-implements)).
 
@@ -541,12 +588,16 @@ SRTP and SRTCP come from `ironrdp-srtp`, re-exported as `srtp`; besides the two 
 `ironrdp-directstream-tokio` signals through Trouter and the conversation service, connects ICE (with STUN and UDP TURN servers from orchestration), runs DTLS 1.2 through `dimpl` pinned to the orchestration certificate, and opens the data channel in the protocol the answer selects: the `main-channel` SCTP data channel or the RTP data mode.
 It offers both ` rtp sctp` and its RTP SSRCs; a tie goes to SCTP.
 Its connection errors carry a `ConnectFailure` with the disconnect reason Windows App reports: 516 when its 180-second connection timeout runs out, and 527 when the connect budget does.
-`ironrdp-directstream` exposes the table above as `session::disconnect_reason`, and `CloseReason::disconnect_reason` applies it to a terminated session, but no signalling event reports a session termination yet.
+`ironrdp-directstream` exposes the disconnect reason table as `session::disconnect_reason`, which `CloseReason::disconnect_reason` applies to a terminated session, and reads the call leg's `end` callback with `ngc::CallEnd`, whose `result_code` applies the call end table.
+`Ic3Signaling` reports a call end through `Signaling::termination`.
+Before the data channel opens, `connect_session` then fails with a `ConnectFailure` carrying the terminated session's disconnect reason.
+After it opens, the connection's `termination` keeps the Trouter connection open, and `SessionChannel` fails the data channel's reads with `SessionTerminated`, which carries the disconnect reason.
 `spawn_video_receiver` decrypts and depacketizes the video and hands access units to a caller-supplied decoder, whose frames reach `MediaChannels`.
 
 The IronRDP client falls back to the gateway when DirectStream fails, logging the disconnect reason, so that a session host the gateway still reaches connects.
 Windows App does not: it ends the connection with the disconnect reason.
 With `ConfigBuilder::with_direct_stream_gateway_fallback(false)` the IronRDP client does the same, and the connection fails with an error whose source is the `ConnectFailure`.
+Once connected, the client reads RDP through `SessionChannel`, and a call end ends the session without reconnecting, with an error whose source is the `SessionTerminated`.
 
 ## Not recovered
 
@@ -564,3 +615,4 @@ With `ConfigBuilder::with_direct_stream_gateway_fallback(false)` the IronRDP cli
 - Any meaning of the DsGfx `SurfaceId`, the stream create `Size` and `Rect`, and the stream start `Rect.Size` beyond logging.
 - What the server does differently for DsGfx capability versions 1 and 2.
 - How the DirectStream library assigns the RTP packets of a media line to the receive stream of its label, and what it decodes when the line carries several RTP sources.
+- Which call states give a bodiless `end` callback code 0 rather than 603, which call ends the stack generates itself, and whether the `conversationEnd` callback ends the session (IronRDP reads only the call leg's `end` callback, and a bodiless one as code 603).

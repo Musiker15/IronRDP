@@ -150,3 +150,109 @@ pub fn callback_name<'a>(url: &'a str, call_id: &str) -> Option<&'a str> {
         path.get(start..)
     })
 }
+
+/// Name of the call leg callback the call controller posts the end of the call to.
+pub const END_CALLBACK: &str = "end";
+
+/// `HRESULT` Windows App gives a call end whose code and subcode are not in its table.
+pub const UNMAPPED_CALL_END_RESULT: u32 = 0x8453_0001;
+
+/// Windows App's `HRESULT` for each call end code and subcode, with the name its error message gives it.
+const CALL_END_RESULTS: [(u32, u32, u32, &str); 21] = [
+    (403, 0, 0x8453_0002, "DirectStreamConnectionCanceledOnTimeout"),
+    (403, 10011, 0x8453_0003, "DirectStreamConnectionTimeoutAfterAttach"),
+    (408, 0, 0x8453_0018, "DirectStreamConversationEstablishmentFailed"),
+    (408, 3104, 0x8453_000C, "DirectStreamMediaOfferTimeout"),
+    (408, 10057, 0x8453_0004, "DirectStreamConnectionTimeout"),
+    (408, 10325, 0x8453_0004, "DirectStreamConnectionTimeout"),
+    (410, 0, 0x8453_0005, "DirectStreamGeneralMediaError"),
+    (410, 3113, 0x8453_000D, "DirectStreamMediaConferenceCreationFailed"),
+    (410, 3806, 0x8453_0006, "DirectStreamConnectionMediaError"),
+    (410, 3808, 0x8453_0007, "DirectStreamMediaError"),
+    (429, 10110, 0x8453_0008, "DirectStreamExceededMaxCallLifetime"),
+    (430, 10065, 0x8453_000E, "DirectStreamSignalingGatewayTimeout"),
+    (430, 10112, 0x8453_0017, "DirectStreamSignalingSendFailed"),
+    (430, 10315, 0x8453_000F, "DirectStreamSignalingLocalError"),
+    (430, 10317, 0x8453_0010, "DirectStreamSignalingNotFound"),
+    (480, 10037, 0x8453_0011, "DirectStreamNoEndpointsRegistered"),
+    (480, 10076, 0x8453_0012, "DirectStreamEndpointDeliveryFailed"),
+    (487, 0, 0x8453_0013, "DirectStreamLocalUserInitiated"),
+    (487, 10004, 0x8453_0014, "DirectStreamRequestTerminatedOnTimeout"),
+    (496, 4026, 0x8453_0016, "DirectStreamDnsResolveFailure"),
+    (500, 70084, 0x8453_0015, "DirectStreamServiceError"),
+];
+
+/// How the call controller ended a call, as the body of the call leg's `end` callback says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallEnd {
+    /// The SIP-like status code, such as 487 for a call the user ended.
+    pub code: u32,
+    /// The service's subcode that refines `code`.
+    pub sub_code: u32,
+    /// The service's phrase, when it gave one.
+    pub phrase: Option<String>,
+}
+
+impl CallEnd {
+    /// The end the media stack assumes for an `end` callback without a body: code 603 and subcode 0.
+    ///
+    /// In some call states it assumes code 0 instead; which states those are was not recovered.
+    pub const WITHOUT_BODY: Self = Self {
+        code: 603,
+        sub_code: 0,
+        phrase: None,
+    };
+
+    /// Reads the call end from the body of an `end` callback.
+    ///
+    /// The body carries a `callEnd` object with `code`, `subCode` and `phrase`.
+    /// Members that are missing or are not 32-bit unsigned numbers read as 0, as the media stack's readers leave them.
+    /// A body that is empty or not JSON reads as [`Self::WITHOUT_BODY`].
+    pub fn from_body(body: &str) -> Self {
+        let Ok(body) = serde_json::from_str::<Value>(body) else {
+            return Self::WITHOUT_BODY;
+        };
+        let call_end = &body["callEnd"];
+        let number = |name: &str| {
+            call_end[name]
+                .as_u64()
+                .and_then(|value| u32::try_from(value).ok())
+                .unwrap_or(0)
+        };
+        Self {
+            code: number("code"),
+            sub_code: number("subCode"),
+            phrase: call_end["phrase"].as_str().map(str::to_owned),
+        }
+    }
+
+    /// The call end a Trouter request reports, when it is the `end` callback of the call leg of `call_id`.
+    pub fn from_callback(url: &str, call_id: &str, body: &str) -> Option<Self> {
+        let call_leg_end = call_link_path(call_id, END_CALLBACK);
+        let path = url.split('?').next().unwrap_or(url);
+        path.ends_with(&call_leg_end).then(|| Self::from_body(body))
+    }
+
+    /// The `HRESULT` Windows App reports for this end.
+    ///
+    /// Code and subcode 0 give 0, a pair in Windows App's table gives its value, and any other pair gives
+    /// [`UNMAPPED_CALL_END_RESULT`].
+    pub fn result_code(&self) -> u32 {
+        if self.code == 0 && self.sub_code == 0 {
+            return 0;
+        }
+        self.entry()
+            .map_or(UNMAPPED_CALL_END_RESULT, |(_, _, result, _)| *result)
+    }
+
+    /// The name Windows App's error message gives this end, when its code and subcode are in the table.
+    pub fn name(&self) -> Option<&'static str> {
+        self.entry().map(|(_, _, _, name)| *name)
+    }
+
+    fn entry(&self) -> Option<&'static (u32, u32, u32, &'static str)> {
+        CALL_END_RESULTS
+            .iter()
+            .find(|(code, sub_code, _, _)| *code == self.code && *sub_code == self.sub_code)
+    }
+}

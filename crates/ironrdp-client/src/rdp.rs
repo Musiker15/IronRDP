@@ -2256,9 +2256,16 @@ impl AutoReconnectPolicy {
 }
 
 fn is_transport_read_error(error: &io::Error) -> bool {
-    !error
-        .get_ref()
-        .is_some_and(|source| source.is::<ironrdp_core::DecodeError>())
+    let Some(source) = error.get_ref() else {
+        return true;
+    };
+    // Windows App does not reconnect a DirectStream session the calling service ended.
+    // UNTESTED: that such a read error does not reconnect.
+    #[cfg(feature = "avd-directstream")]
+    if source.is::<ironrdp_directstream_tokio::SessionTerminated>() {
+        return false;
+    }
+    !source.is::<ironrdp_core::DecodeError>()
 }
 
 fn is_transport_session_error(error: &(dyn core::error::Error + 'static)) -> bool {
@@ -5843,7 +5850,16 @@ async fn active_session(
                                 ironrdp_session::custom_err!("read frame", error),
                             ));
                         }
-                        Err(error) => return Err(ironrdp_session::custom_err!("read frame", error)),
+                        Err(error) => {
+                            // UNTESTED: that the session loop ends with the termination as the error's source; the
+                            // channel's read error is tested.
+                            #[cfg(feature = "avd-directstream")]
+                            if let Some(terminated) = ironrdp_directstream_tokio::SessionTerminated::from_io_error(&error) {
+                                // Windows App ends the session with the mapped disconnect reason.
+                                return Err(ironrdp_session::custom_err!("DirectStream session", terminated));
+                            }
+                            return Err(ironrdp_session::custom_err!("read frame", error));
+                        }
                     };
                     trace!(?action, frame_length = payload.len(), "Frame received");
                     let mut outputs =

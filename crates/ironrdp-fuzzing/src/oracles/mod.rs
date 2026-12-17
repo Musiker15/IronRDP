@@ -2736,6 +2736,9 @@ pub fn directstream_signaling_parse(data: &[u8]) {
             }
             let _ = TrouterRequest::from_json(text);
             let _ = ngc::callback_name(text, "call");
+            let call_end = ngc::CallEnd::from_body(text);
+            let _ = (call_end.result_code(), call_end.name());
+            let _ = ngc::CallEnd::from_callback(text, "call", text);
         }
         2 => {
             let Ok(frame) = Frame::parse(text) else {

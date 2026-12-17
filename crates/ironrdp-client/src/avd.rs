@@ -865,9 +865,11 @@ pub(crate) async fn connect_avd_gateway(
             info!(target = %outcome.avd_config.destination, "Connected over DirectStream");
             #[cfg(feature = "dsgfx")]
             crate::dsgfx::attach(&mut outcome.avd_config, &connection).await;
+            // Reads fail once the calling service ends the session, which ends the connection with the mapped reason.
+            let channel = ironrdp_directstream_tokio::SessionChannel::new(connection.channel, connection.termination);
             return finish_gateway_connection(
                 &outcome.avd_config,
-                connection.channel,
+                channel,
                 GatewayConnectionInfo {
                     // The data channel has no socket address of its own.
                     client_addr: core::net::SocketAddr::from(([0, 0, 0, 0], 0)),

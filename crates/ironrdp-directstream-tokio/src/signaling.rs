@@ -2,9 +2,10 @@ use core::fmt;
 use core::pin::Pin;
 use core::time::Duration;
 use std::io;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use futures_util::{SinkExt as _, StreamExt as _};
-use ironrdp_directstream::ngc::{self, ConversationRequest};
+use ironrdp_directstream::ngc::{self, CallEnd, ConversationRequest};
 use ironrdp_directstream::session::TokenPurpose;
 use ironrdp_directstream::trouter::{
     CONNECTED_EVENT, ConnectRequest, ConnectionInfo, Frame, FrameKind, TrouterAuth, TrouterRequest,
@@ -18,6 +19,7 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tracing::{debug, trace, warn};
 
 use crate::connect::{SessionAnswer, Signaling, StartSessionRequest};
+use crate::termination::{SessionTermination, SessionTerminator, session_termination};
 
 /// A byte stream a WebSocket runs over, usually TLS over TCP.
 pub trait WebSocketStreamIo: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
@@ -70,6 +72,8 @@ impl Ic3Config {
 ///
 /// Login opens the Trouter WebSocket and waits for its connection description; starting the session posts a
 /// conversation request carrying the SDP offer and waits for the session host's answer on a Trouter callback.
+/// The call leg's `end` callback reports the end of the session through [`Signaling::termination`], whose
+/// terminations keep the Trouter connection open after this value is dropped.
 // UNTESTED: against the Microsoft calling service. Which authentication header the service expects from a
 // DirectStream client (an Entra ID bearer token or a Skype token from a token exchange) is not recovered; this driver
 // sends the Entra ID token as a bearer token.
@@ -81,6 +85,10 @@ pub struct Ic3Signaling {
     client_mri: Option<String>,
     token: Option<String>,
     trouter: Option<TrouterSession>,
+    /// The call the Trouter connection reports the end of.
+    call_id: Arc<Mutex<Option<String>>>,
+    terminator: SessionTerminator,
+    termination: SessionTermination,
 }
 
 impl fmt::Debug for Ic3Signaling {
@@ -95,17 +103,21 @@ impl fmt::Debug for Ic3Signaling {
 struct TrouterSession {
     info: ConnectionInfo,
     requests: mpsc::Receiver<TrouterRequest>,
-    task: JoinHandle<()>,
+    task: Arc<TrouterTask>,
 }
 
-impl Drop for TrouterSession {
+/// Serves the Trouter connection until the last holder drops it.
+struct TrouterTask(JoinHandle<()>);
+
+impl Drop for TrouterTask {
     fn drop(&mut self) {
-        self.task.abort();
+        self.0.abort();
     }
 }
 
 impl Ic3Signaling {
     pub fn new(config: Ic3Config, http: reqwest::Client, connector: StreamConnector, tokens: TokenSource) -> Self {
+        let (terminator, termination) = session_termination();
         Self {
             config,
             http,
@@ -114,6 +126,9 @@ impl Ic3Signaling {
             client_mri: None,
             token: None,
             trouter: None,
+            call_id: Arc::new(Mutex::new(None)),
+            terminator,
+            termination,
         }
     }
 
@@ -186,6 +201,8 @@ impl Ic3Signaling {
         debug!(surl = %info.surl, "Trouter connected");
 
         let (requests_tx, requests_rx) = mpsc::channel(32);
+        let call_id = Arc::clone(&self.call_id);
+        let terminator = self.terminator.clone();
         let task = tokio::spawn(async move {
             while let Some(message) = socket.next().await {
                 let text = match message {
@@ -201,8 +218,28 @@ impl Ic3Signaling {
                     FrameKind::Message | FrameKind::Json => match TrouterRequest::from_json(&frame.data) {
                         Ok(request) => {
                             let reply = request.respond(200, "");
-                            if requests_tx.send(request).await.is_err() {
-                                break;
+                            let call_end = {
+                                let call_id = call_id.lock().unwrap_or_else(PoisonError::into_inner);
+                                call_id
+                                    .as_deref()
+                                    .and_then(|call_id| CallEnd::from_callback(&request.url, call_id, &request.body))
+                            };
+                            if let Some(call_end) = call_end {
+                                let code = call_end.result_code();
+                                debug!(
+                                    end_code = call_end.code,
+                                    sub_code = call_end.sub_code,
+                                    phrase = ?call_end.phrase,
+                                    name = ?call_end.name(),
+                                    code = format_args!("{code:#010x}"),
+                                    "Calling service ended the call"
+                                );
+                                terminator.terminate(code);
+                            }
+                            // Nothing reads the requests once the session started, so a full or closed queue drops
+                            // them rather than stopping the connection.
+                            if let Err(error) = requests_tx.try_send(request) {
+                                trace!(%error, "Dropping a Trouter request");
                             }
                             Some(reply)
                         }
@@ -226,7 +263,7 @@ impl Ic3Signaling {
         Ok(TrouterSession {
             info,
             requests: requests_rx,
-            task,
+            task: Arc::new(TrouterTask(task)),
         })
     }
 }
@@ -244,6 +281,13 @@ impl Signaling for Ic3Signaling {
         Ok(())
     }
 
+    fn termination(&self) -> SessionTermination {
+        match &self.trouter {
+            Some(session) => self.termination.clone().keeping_alive(Arc::clone(&session.task)),
+            None => self.termination.clone(),
+        }
+    }
+
     async fn start_session(&mut self, request: StartSessionRequest<'_>) -> io::Result<SessionAnswer> {
         let session = self
             .trouter
@@ -255,6 +299,7 @@ impl Signaling for Ic3Signaling {
             .as_deref()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "orchestration gave no client MRI"))?;
         let call_id = uuid::Uuid::new_v4().to_string();
+        *self.call_id.lock().unwrap_or_else(PoisonError::into_inner) = Some(call_id.clone());
         let body = ConversationRequest {
             from_id,
             endpoint_id: &self.config.endpoint_id,
