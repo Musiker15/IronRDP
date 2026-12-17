@@ -40,7 +40,7 @@ use tracing::{debug, info, trace, warn};
 use crate::config::{Config, Publication};
 use crate::geometry::{Layout, Scale};
 use crate::keymap::{KeyboardLayout, PressedKeys, mac_keycode};
-use crate::native::menu::{MenuBar, Strip};
+use crate::native::menu::{MenuBar, MenuCommand, Strip};
 use crate::native::{self, Bounds, Button, Capture, InputEvent, NativeWindow, Permissions, WindowAction};
 use crate::server::GfxHandler;
 use crate::test_pattern::{self, TestPattern};
@@ -717,6 +717,8 @@ pub(crate) struct Controller {
     /// Indexed by CoreGraphics number, not by the ID sent to the client.
     windows: BTreeMap<u32, RemoteWindow>,
     menu: Option<MenuBar>,
+    menu_stale: bool,
+    menu_press: Option<MenuCommand>,
     pending_insets: HashMap<(i32, u32), Instant>,
     z_order: Vec<u32>,
     /// Active window last reported to the client.
@@ -762,6 +764,8 @@ impl Controller {
             next_rail_id: 1,
             windows: BTreeMap::new(),
             menu: None,
+            menu_stale: false,
+            menu_press: None,
             pending_insets: HashMap::new(),
             z_order: Vec::new(),
             active_window: MonitoredDesktop::NO_ACTIVE_WINDOW,
@@ -973,6 +977,7 @@ impl Controller {
             self.client_area = None;
         }
         self.grab = None;
+        self.menu_press = None;
         for window in self.windows.values_mut() {
             window.retire_stream();
             window.monitor = layout.select(window.displayed, layout.primary);
@@ -1070,6 +1075,8 @@ impl Controller {
         }
         self.z_order.clear();
         self.menu = None;
+        self.menu_stale = false;
+        self.menu_press = None;
         self.pending_insets.clear();
         self.active_window = MonitoredDesktop::NO_ACTIVE_WINDOW;
     }
@@ -1514,6 +1521,16 @@ impl Controller {
         }
         let (cx, cy) = self.client_pointer;
         let point = self.layout.point(self.client_pointer);
+        if let MouseEvent::Button {
+            button: MouseButton::Left,
+            pressed,
+            ..
+        } = event
+            && self.menu_button(point, pressed)
+        {
+            self.input.click = None;
+            return;
+        }
         let target = self.window_at(point.0, point.1);
         if self.input.pressed_buttons == 0 {
             let click = matches!(
@@ -1526,7 +1543,8 @@ impl Controller {
             );
             if let Some((strip, index)) = target.and_then(|w| w.menu_hit(point)) {
                 let selected = strip.menu.selected.map(|(i, _)| i);
-                if target.is_some_and(|w| w.streaming)
+                if !self.menu_stale
+                    && target.is_some_and(|w| w.streaming)
                     && let Some(i) = index
                     && strip.menu.items[i].enabled
                     && (click || matches!(event, MouseEvent::Move { .. }) && selected.is_some() && selected != index)
@@ -1542,14 +1560,29 @@ impl Controller {
                 && let Some(menu) = &self.menu
                 && let Some((index, _)) = menu.selected
             {
-                if let Err(error) = menu.press(index, true) {
+                if !self.menu_stale
+                    && let Err(error) = menu.press(index, true)
+                {
                     debug!(%error, "Cannot dismiss application menu");
                 }
                 self.input.click = None;
                 return;
             }
         }
-        let mapped = target.map(|window| window.native_point(point));
+        let mapped = target.map_or(self.input.pointer, |window| window.native_point(point));
+        let hover = if self.input.pressed_buttons == 0
+            && matches!(event, MouseEvent::Move { .. })
+            && let Some(window) = target.filter(|w| w.native.is_menu())
+            && let Some(menu) = &self.menu
+        {
+            let Some(hover) = menu.hover_point(&window.native, mapped) else {
+                trace!("No safe hover point on the menu row");
+                return;
+            };
+            hover
+        } else {
+            mapped
+        };
         let grab = match event {
             MouseEvent::Button {
                 button: MouseButton::Left,
@@ -1565,7 +1598,7 @@ impl Controller {
         {
             active.track(point)
         } else {
-            mapped.unwrap_or(self.input.pointer)
+            hover
         };
         if let MouseEvent::Move { x: px, y: py } | MouseEvent::Button { x: px, y: py, .. } = &mut event {
             *px = x;
@@ -1600,7 +1633,13 @@ impl Controller {
                 return;
             }
             let raise = matches!(input, InputEvent::Button { .. } | InputEvent::Scroll { .. });
-            if let Err(error) = native::confirm_target(&entry.native, x, y, raise) {
+            let confirmed = native::confirm_target(&entry.native, x, y, raise).and_then(|hit| {
+                if hover != mapped {
+                    native::menu::confirm_hover(pid, mapped.0, y, &hit)?;
+                }
+                Ok(())
+            });
+            if let Err(error) = confirmed {
                 if raise {
                     warn!(id, pid, x, y, %error, "Ignoring pointer input with an unconfirmed target");
                 }
@@ -1637,6 +1676,35 @@ impl Controller {
         if grab.is_some() && self.input.pressed_buttons & Button::Left.bit() != 0 {
             self.grab = grab;
         }
+    }
+
+    fn menu_button(&mut self, point: (i32, i32), pressed: bool) -> bool {
+        let previous = self.menu_press.take();
+        let Some(menu) = self.menu.as_ref().filter(|m| m.selected.is_some() || self.menu_stale) else {
+            return false;
+        };
+        if self.input.pressed_buttons != 0 {
+            return false;
+        }
+        let Some(window) = self.window_at(point.0, point.1).filter(|w| w.native.is_menu()) else {
+            return false;
+        };
+        // Never replay an uncertain menu action as a Quartz click on a possibly different command.
+        if self.menu_stale || !window.streaming || !pressed && previous.is_none() {
+            return true;
+        }
+        match menu.command(&window.native, window.native_point(point)) {
+            Ok(command) if pressed => self.menu_press = Some(command),
+            Ok(command) => {
+                if let Some(previous) = previous
+                    && let Err(error) = command.release(previous)
+                {
+                    debug!(%error, "Cannot select menu item");
+                }
+            }
+            Err(error) => debug!(%error, "Ignoring unconfirmed menu item"),
+        }
+        true
     }
 
     fn update_pointer(&self, sample: impl FnOnce(&NativeWindow, u16, u16, u32) -> Option<RGBAPointer>) {
@@ -1715,6 +1783,33 @@ impl Controller {
             }
             tokio::time::sleep(POLL_INTERVAL).await;
         }
+    }
+
+    fn refresh_menu(&mut self, owner: Option<&NativeWindow>, read: impl FnOnce(i32) -> anyhow::Result<MenuBar>) {
+        let next = match owner.map(|w| read(w.pid)).transpose() {
+            Ok(menu) => menu,
+            Err(error) => {
+                trace!(%error, "Application menu unavailable");
+                // Keep the strip for one missed sample, but never dispatch from stale geometry.
+                if !self.menu_stale
+                    && self
+                        .menu
+                        .as_ref()
+                        .zip(owner)
+                        .is_some_and(|(m, w)| m.pid == w.pid && m.window == w.id)
+                {
+                    self.menu_stale = true;
+                    self.menu_press = None;
+                    return;
+                }
+                None
+            }
+        };
+        if self.menu != next {
+            self.menu_press = None;
+        }
+        self.menu_stale = false;
+        self.menu = next;
     }
 
     async fn poll(&mut self, motion_tick: bool) {
@@ -1822,17 +1917,11 @@ impl Controller {
         }
 
         if self.grab.is_none() && (!motion_tick || current.iter().any(|w| w.layer != 0)) {
-            self.menu = current
+            let owner = current
                 .iter()
                 .find(|w| !w.minimized && !w.is_popup())
-                .filter(|w| can_position && w.id != test_pattern::WINDOW_ID && native::is_active(w.pid))
-                .and_then(|w| match MenuBar::read(w.pid, &current) {
-                    Ok(menu) => Some(menu),
-                    Err(error) => {
-                        trace!(%error, "Application menu unavailable");
-                        None
-                    }
-                });
+                .filter(|w| can_position && w.id != test_pattern::WINDOW_ID && native::is_active(w.pid));
+            self.refresh_menu(owner, |pid| MenuBar::read(pid, &current));
         }
         let deadline = Instant::now() + WRITE_TIMEOUT;
         let orders = self.window_orders(&current);
@@ -2121,11 +2210,13 @@ impl Controller {
             let old = entry.displayed;
             if (old.width, old.height) != (bounds.width, bounds.height)
                 && !native.minimized
-                && !native.is_popup()
                 && native.id != test_pattern::WINDOW_ID
-                && let Some(handle) = &self.gfx
             {
-                entry.preview_resize(handle, bounds);
+                if native.is_popup() {
+                    entry.retire_stream();
+                } else if let Some(handle) = &self.gfx {
+                    entry.preview_resize(handle, bounds);
+                }
             }
             entry.displayed = bounds;
             entry.native = native.clone();
@@ -3056,6 +3147,24 @@ mod tests {
         controller.update_streams(true, |_| {}).unwrap();
         assert!(resized.upgrade().is_none());
         assert!(controller.update_streams(false, |_| {}).is_err());
+    }
+
+    // oracle: reference AppKit reused the 133 by 69 point Open Recent popup for the 268 by 534 point Edit menu.
+    // oracle: mutant a capture failure on the old submenu delays the replacement menu's first frame.
+    #[test]
+    fn a_reused_popup_starts_capture_without_waiting_for_the_old_stream_retry() {
+        let mut controller = controller();
+        let mut popup = window(43, 101);
+        popup.bounds.width = 133;
+        popup.bounds.height = 69;
+        controller.window_orders(core::slice::from_ref(&popup));
+        controller.windows.get_mut(&43).unwrap().retry_after = Some(Instant::now() + Duration::from_secs(1));
+        popup.bounds.width = 268;
+        popup.bounds.height = 534;
+        controller.window_orders(&[popup]);
+        let started = core::cell::Cell::new(false);
+        controller.update_streams(true, |_| started.set(true)).unwrap();
+        assert!(started.get());
     }
 
     // oracle: mutant without incoming input, a stalled stream stays alive after disconnect.
@@ -3998,6 +4107,7 @@ mod tests {
             window: 42,
             pid: doc.pid,
             title_height: 32,
+            zoom: None,
             items: vec![MenuItem {
                 title: "File".into(),
                 width: 42,
@@ -4011,7 +4121,12 @@ mod tests {
         assert_eq!(w.native_point((100, 98)), (100, 98));
         assert_eq!(w.native_point((100, 138)), (100, 114));
         assert_eq!(w.native_point((709, 535)), (709, 511));
-        controller.menu = None;
+        // oracle: mutant a single failed Accessibility read resizes the document and shifts a click by one row.
+        controller.refresh_menu(Some(&doc), |_| anyhow::bail!("menu unavailable"));
+        controller.window_orders(core::slice::from_ref(&doc));
+        assert_eq!(controller.windows[&42].displayed.height, 454);
+        assert_eq!(controller.windows[&42].native_point((100, 138)), (100, 114));
+        controller.refresh_menu(None, |_| panic!("inactive application"));
         controller.window_orders(&[doc]);
         assert_eq!(controller.windows[&42].displayed.height, 430);
     }
@@ -4049,6 +4164,12 @@ mod tests {
             window: 42,
             pid: doc.pid,
             title_height: 32,
+            zoom: Some(Bounds {
+                x: 144,
+                y: 90,
+                width: 16,
+                height: 16,
+            }),
             items: vec![
                 MenuItem {
                     title: "TextEdit".into(),
@@ -4069,6 +4190,11 @@ mod tests {
         let file = &controller.windows[&43];
         assert_eq!((file.displayed.x, file.displayed.y), (773, 256));
         assert_eq!(file.native_point((780, 268)), (120, 43));
+        // oracle: reference TextEdit starts window tiling at (153, 96) even under File > Open Recent.
+        controller.on_mouse(MouseEvent::Move { x: 813, y: 321 }, Instant::now());
+        let (x, y) = controller.input.pointer;
+        assert_eq!(y, 96);
+        assert!((113..384).contains(&x) && !(144..160).contains(&x));
         let submenu = controller.windows[&44].displayed;
         assert_eq!((submenu.x, submenu.y), (1040, 304));
     }
@@ -4098,6 +4224,7 @@ mod tests {
             window: doc.id,
             pid: doc.pid,
             title_height: 32,
+            zoom: None,
             items: vec![MenuItem {
                 title: "Edit".into(),
                 width: 44,

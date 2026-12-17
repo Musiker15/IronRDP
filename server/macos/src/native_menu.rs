@@ -11,8 +11,8 @@ use objc2_core_graphics::{
 use objc2_foundation::{NSDictionary, NSString};
 
 use super::{
-    Bounds, Capture, NativeWindow, ax_attribute, ax_bounds, ax_perform, ax_string, is_active, limit_activation_wait,
-    list_windows, unique_window,
+    Bounds, Capture, NativeWindow, ax_attribute, ax_bounds, ax_perform, ax_string, confirm_target, is_active,
+    limit_activation_wait, list_windows, pointer_element, unique_window,
 };
 use crate::geometry::{MAX_DIMENSION, Scale};
 
@@ -28,8 +28,24 @@ pub(crate) struct MenuBar {
     pub(crate) window: u32,
     pub(crate) pid: i32,
     pub(crate) title_height: u32,
+    pub(crate) zoom: Option<Bounds>,
     pub(crate) items: Vec<MenuItem>,
     pub(crate) selected: Option<(usize, Bounds)>,
+}
+
+#[derive(PartialEq)]
+pub(crate) struct MenuCommand {
+    window: u32,
+    item: CFRetained<AXUIElement>,
+    title: String,
+    bounds: Bounds,
+}
+
+impl MenuCommand {
+    pub(crate) fn release(self, pressed: Self) -> anyhow::Result<()> {
+        ensure!(self == pressed, "menu item changed during click");
+        ax_perform(&self.item, "AXPress")
+    }
 }
 
 fn children(element: &AXUIElement) -> anyhow::Result<Vec<CFRetained<AXUIElement>>> {
@@ -54,8 +70,16 @@ fn flag(element: &AXUIElement, name: &'static str) -> anyhow::Result<bool> {
         .as_bool())
 }
 
+pub(crate) fn confirm_hover(pid: i32, x: u16, y: u16, hit: &AXUIElement) -> anyhow::Result<()> {
+    ensure!(
+        *pointer_element(pid, x, y)? == *hit && ax_string(hit, "AXRole").as_deref() == Some("AXMenuItem"),
+        "hover target changed"
+    );
+    Ok(())
+}
+
 impl MenuBar {
-    fn focused(pid: i32, windows: &[NativeWindow]) -> anyhow::Result<(u32, u32, Vec<CFRetained<AXUIElement>>)> {
+    fn focused(pid: i32, windows: &[NativeWindow]) -> anyhow::Result<(Self, Vec<CFRetained<AXUIElement>>)> {
         ensure!(is_active(pid), "application is not active");
         // SAFETY: Creating an application element has no preconditions.
         let app = unsafe { AXUIElement::new_application(pid) };
@@ -90,40 +114,44 @@ impl MenuBar {
         // Status items belong to AXExtrasMenuBar, which we never query.
         ensure!(1 < headings.len(), "no application menus");
         headings.remove(0);
-        Ok((windows[index].id, height, headings))
+        let zoom = ax_attribute(focused, "AXZoomButton")
+            .ok()
+            .and_then(|button| ax_bounds(button.downcast_ref::<AXUIElement>()?).ok());
+        let menu = Self {
+            window: windows[index].id,
+            pid,
+            title_height: height,
+            zoom,
+            items: Vec::new(),
+            selected: None,
+        };
+        Ok((menu, headings))
     }
 
     pub(crate) fn read(pid: i32, windows: &[NativeWindow]) -> anyhow::Result<Self> {
-        let (window, title_height, headings) = Self::focused(pid, windows)?;
-        let mut items = Vec::new();
-        let mut selected = None;
+        let (mut bar, headings) = Self::focused(pid, windows)?;
+        bar.items.reserve(headings.len());
         for (index, heading) in headings.iter().enumerate() {
             let title = ax_string(heading, "AXTitle").context("missing menu title")?;
             ensure!(!title.is_empty() && title.len() <= 512, "unsupported menu title");
             let width = ax_bounds(heading)?.width;
             if flag(heading, "AXSelected")? {
                 let menus = children(heading)?;
-                selected = Some((index, ax_bounds(menus.first().context("missing dropdown")?)?));
+                bar.selected = Some((index, ax_bounds(menus.first().context("missing dropdown")?)?));
             }
-            items.push(MenuItem {
+            bar.items.push(MenuItem {
                 title,
                 width,
                 enabled: flag(heading, "AXEnabled")?,
             });
         }
-        Ok(Self {
-            window,
-            pid,
-            title_height,
-            items,
-            selected,
-        })
+        Ok(bar)
     }
 
-    pub(crate) fn press(&self, index: usize, cancel: bool) -> anyhow::Result<()> {
+    fn heading(&self, index: usize) -> anyhow::Result<CFRetained<AXUIElement>> {
         let windows = list_windows(&[self.pid])?;
-        let (window, _, headings) = Self::focused(self.pid, &windows)?;
-        ensure!(window == self.window, "menu owner changed");
+        let (bar, headings) = Self::focused(self.pid, &windows)?;
+        ensure!(bar.window == self.window, "menu owner changed");
         let heading = headings.get(index).context("menu removed")?;
         let item = self.items.get(index).context("unknown menu")?;
         ensure!(
@@ -132,12 +160,85 @@ impl MenuBar {
         );
         limit_activation_wait(heading)?;
         ensure!(is_active(self.pid), "menu application lost focus");
-        if cancel {
-            ensure!(flag(heading, "AXSelected")?, "menu already closed");
-            ax_perform(heading, "AXCancel")
-        } else {
-            ax_perform(heading, "AXPress")
+        Ok(heading.clone())
+    }
+
+    pub(crate) fn hover_point(&self, popup: &NativeWindow, (x, y): (u16, u16)) -> Option<(u16, u16)> {
+        let Some(zoom) = self.zoom else { return Some((x, y)) };
+        if self.selected.is_none()
+            || popup.owner != Some(self.window)
+            || popup.pid != self.pid
+            || !zoom.contains_point(x, y)
+        {
+            return Some((x, y));
         }
+        // AppKit can start window tiling even when a dropdown covers the green button.
+        // Hover on the wider side of the button, without changing the menu row.
+        let left = popup.bounds.x.max(0);
+        let right = popup
+            .bounds
+            .x
+            .saturating_add_unsigned(popup.bounds.width)
+            .min(i32::from(u16::MAX));
+        let end = zoom.x.saturating_add_unsigned(zoom.width);
+        let safe = if zoom.x.saturating_sub(left) < right.saturating_sub(end) {
+            end.midpoint(right)
+        } else {
+            left.midpoint(zoom.x)
+        };
+        let safe = u16::try_from(safe).ok()?;
+        (!zoom.contains_point(safe, y) && popup.bounds.contains_point(safe, y)).then_some((safe, y))
+    }
+
+    pub(crate) fn command(&self, popup: &NativeWindow, (x, y): (u16, u16)) -> anyhow::Result<MenuCommand> {
+        let (index, root) = self.selected.context("no menu selected")?;
+        ensure!(
+            popup.pid == self.pid && popup.owner == Some(self.window),
+            "menu owner changed"
+        );
+        let item = confirm_target(popup, x, y, true)?;
+        limit_activation_wait(&item)?;
+        ensure!(
+            ax_string(&item, "AXRole").as_deref() == Some("AXMenuItem") && flag(&item, "AXEnabled")?,
+            "not an enabled menu item"
+        );
+        let bounds = ax_bounds(&item)?;
+        ensure!(bounds.contains_point(x, y), "menu item moved");
+        let title = ax_string(&item, "AXTitle").context("missing command title")?;
+        let heading = self.heading(index)?;
+        // AppKit reuses popup windows when switching headings, even while tracking a submenu.
+        let mut parent = ax_attribute(&item, "AXParent")?;
+        for depth in 0..16 {
+            let menu = parent.downcast_ref::<AXUIElement>().context("invalid menu parent")?;
+            let rect = ax_bounds(menu)?;
+            ensure!(depth != 0 || rect == popup.bounds, "popup moved");
+            let owner = ax_attribute(menu, "AXParent")?;
+            let owner = owner.downcast_ref::<AXUIElement>().context("invalid menu owner")?;
+            if *owner == *heading {
+                ensure!(rect == root && flag(&heading, "AXSelected")?, "menu selection changed");
+                return Ok(MenuCommand {
+                    window: popup.id,
+                    item,
+                    title,
+                    bounds,
+                });
+            }
+            ensure!(
+                ax_string(owner, "AXRole").as_deref() == Some("AXMenuItem"),
+                "unexpected menu owner"
+            );
+            parent = ax_attribute(owner, "AXParent")?;
+        }
+        anyhow::bail!("too many nested menus")
+    }
+
+    pub(crate) fn press(&self, index: usize, cancel: bool) -> anyhow::Result<()> {
+        let heading = self.heading(index)?;
+        if cancel {
+            ensure!(flag(&heading, "AXSelected")?, "menu already closed");
+            return ax_perform(&heading, "AXCancel");
+        }
+        ax_perform(&heading, "AXPress")
     }
 }
 

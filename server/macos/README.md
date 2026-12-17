@@ -98,6 +98,8 @@ Double-clicks and triple-clicks use the Mac's double-click interval.
 
 Click a heading below the active document's title bar to open the Mac application's native menu.
 Hover over another heading to switch menus, or press Escape or click in the document to dismiss the menu.
+Release the mouse over the same enabled command you pressed.
+If macOS cannot confirm the command or the focused document changes, the server ignores the click.
 The strip adds 24 points per row without covering the document and wraps on narrow windows.
 It appears only when Accessibility identifies the focused standard window, its title bar and its application menus.
 The strip omits the Apple menu and system status items.

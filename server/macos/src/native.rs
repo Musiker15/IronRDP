@@ -102,6 +102,11 @@ pub(crate) struct Bounds {
 }
 
 impl Bounds {
+    fn contains_point(self, x: u16, y: u16) -> bool {
+        (self.x..self.x.saturating_add_unsigned(self.width)).contains(&i32::from(x))
+            && (self.y..self.y.saturating_add_unsigned(self.height)).contains(&i32::from(y))
+    }
+
     fn contains(self, other: Self) -> bool {
         self.x <= other.x
             && self.y <= other.y
@@ -677,9 +682,14 @@ pub(crate) fn is_active(pid: i32) -> bool {
 }
 
 /// AX excludes foreign processes; the front-to-back window list distinguishes documents in the same process.
-pub(crate) fn confirm_target(window: &NativeWindow, x: u16, y: u16, raise: bool) -> anyhow::Result<()> {
+pub(crate) fn confirm_target(
+    window: &NativeWindow,
+    x: u16,
+    y: u16,
+    raise: bool,
+) -> anyhow::Result<CFRetained<AXUIElement>> {
     for retry in [false, true] {
-        check_pointer_process(window.pid, x, y)?;
+        let hit = pointer_element(window.pid, x, y)?;
         let mut snapshot = list_windows(&[window.pid])?;
         reconcile_windows(window.pid, &mut snapshot)?;
         let current = snapshot
@@ -688,18 +698,10 @@ pub(crate) fn confirm_target(window: &NativeWindow, x: u16, y: u16, raise: bool)
             .context("window moved or closed before input")?;
         let front = snapshot
             .iter()
-            .find(|w| {
-                let b = w.bounds;
-                let (x, y) = (i32::from(x), i32::from(y));
-                !w.minimized
-                    && b.x <= x
-                    && x < b.x.saturating_add_unsigned(b.width)
-                    && b.y <= y
-                    && y < b.y.saturating_add_unsigned(b.height)
-            })
+            .find(|w| !w.minimized && w.bounds.contains_point(x, y))
             .context("no window at pointer")?;
         if front.id == current.id && (!raise || is_active(window.pid)) {
-            return Ok(());
+            return Ok(hit);
         }
         ensure!(
             raise && !retry && !window.is_popup(),
@@ -717,7 +719,7 @@ pub(crate) fn confirm_target(window: &NativeWindow, x: u16, y: u16, raise: bool)
     bail!("target not confirmed after activation")
 }
 
-fn check_pointer_process(pid: i32, x: u16, y: u16) -> anyhow::Result<()> {
+fn pointer_element(pid: i32, x: u16, y: u16) -> anyhow::Result<CFRetained<AXUIElement>> {
     // SAFETY: Creating the system-wide element has no preconditions.
     let system = unsafe { AXUIElement::new_system_wide() };
     let mut hit = core::ptr::null();
@@ -731,7 +733,7 @@ fn check_pointer_process(pid: i32, x: u16, y: u16) -> anyhow::Result<()> {
     // SAFETY: `target` is a valid process ID out pointer.
     ax_check(unsafe { hit.pid(NonNull::from(&mut target)) }, "AXUIElementGetPid")?;
     ensure!(target == pid, "pointer is over process {target}, not {pid}");
-    Ok(())
+    Ok(hit)
 }
 
 /// A window control request applied through Accessibility.
