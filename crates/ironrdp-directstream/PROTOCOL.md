@@ -163,7 +163,11 @@ The stack also ends calls itself with the same object (`0x180499DE8`): a local r
 The conversation's Trouter request handler (`0x18046C280`) hands its `conversationEnd` callback, number 8 of the conversation's callback names (`0x180479BBC`), to `0x180461DD4`.
 That handler reads the body itself, with no wrapping object, through the base of the `callEnd` schema (`0x1804519AC`) plus `conversationUrl`, `broadcastOperationFailure`, `correlationId`, `threadId`, `messageId`, `conversationType` and `endContext` (`0x18044B6E8`), so code and subcode stay 0 without a body.
 It then ends the conversation (slot `+0x78` of the conversation vtable `0x1809164C0`) with the code and subcode and the end reason `ConversationEndReceivedFromService` (87), or the one subcode 5000, 5001, 5027, 5854 or 5855 picks (`0x180466180`); no check of the call's state was seen on that path.
-Two cases differ: with code 409 and a `Location`, it also rejoins the conversation there (`0x180477A3C`), and code 403 with subcode 6150 does not end the conversation when a conversation flag (bit `0x40` at offset 1124) is set.
+Two cases differ.
+With code 409 and a `Location`, it first stores the `Location` in the conversation (offset `0x9C0`) and hands it to the call (slot `+0x130`, `0x1804CC390`, offset `0xC00`) in `0x180477A3C`, and then still ends the conversation; no new join on that path and no reader of either copy were identified.
+With code 403 and subcode 6150 it does not end the conversation when bit `0x40` of the conversation's flags (offset 1124, `0x180460440`) is set, and instead calls slot `+0x138` (`0x180476830`).
+That checks the flag again and, unless the call's (offset `0x5E8`) slot `+0x38` returns true for 3, calls the call's slot `+0xD8`, then `0x180458F64`, `0x18045BF5C` with 39, the conversation's slot `+0x248` and `0x180468454`; what those do was not traced.
+The conversation copies its flags from offset `0x298` of the parameters it is created with (`0x180449DD7`), which `0x1801F0264` sets from offset `0x3E0` of the API call parameters masked with `0x1FFFFFFF`; a provider fills that field from its slot `+0x20` or `+0x28` (`0x180235F30`); which flag bit `0x40` stands for was not traced.
 That the code and subcode reach the session-terminated event of `rdclientax.dll`, as for `end`, is inferred and was not traced.
 
 A termination reaches `0x1803FC880` whether or not the data channel opened.
@@ -198,7 +202,7 @@ The calling stack signals through two services: a push channel (Trouter) that de
 - Frames use Socket.IO 0.9 syntax: `<type>:<id>[+]:<endpoint>:<data>`.
   Events are `5:<id>+::{"name":...,"args":[...]}`, messages `3:::<json>`, heartbeats `2::`, and close `0::`.
 - The service announces the connection with the event `trouter.connected`, whose first argument carries `id`, `surl` (the callback base URL), `reconnectUrl`, and `ccid` (all required), and `curlb`, `se`, `ttl` (default -1), `dur`, `poll`, and `pollInterval` (default 40) when present.
-  The event `trouter.reconnect` names a new URL.
+  The event `trouter.reconnect` asks for a new connection, as described below.
 - A callback arrives as a JSON object `{id, method, url, headers, body}` (plus an optional `shortUrl`), and the client answers with `{id, status, headers, body}`.
 
 When a connection drops, the Trouter client of `DirectStream.dll` connects again by itself.
@@ -210,7 +214,23 @@ The addresses in this list are in the copy Windows App 2.0.1750.0 ships.
 - An attempt returns to the previous connection's `reconnectUrl` when that connection's `se`, kept in whole seconds, is more than an hour away and its `ttl` is not between 1 and 3599, and goes to the configured connect URL otherwise (`0x1803E2224`).
   From the third failure in a row on, or when a configuration flag (offset `0x1A8`, off by default) is set, it drops the URL's query.
   It then adds `ccid=` with the previous connection's `ccid` unless the URL already has one (`0x1803E1AA0`), and `epid` with the endpoint ID when it has one; `X-ConnectionAttempts` counts the attempts (`0x1803EAB60`).
-- No limit on the attempts was found in that loop; the configuration has a `*Lib/Trouter/MaxReconnectCount` (`0x180117680`) whose use was not traced.
+- The endpoint ID is the one the client's host passes when it opens the client (`0x1803ED8B0`, logged as `epid:%s,act:%d`, from the host's slot `+0x108` in `0x1803DA868`).
+  The host, `TrouterModule`'s (vtable `0x1808D5120`, slot `+0x108` is `0x180117050`), takes it at construction from a stack service (service 22, slot `+0x68`, in `0x18011575C`) given the account's identity; what that service returns was not traced.
+- An attempt that has not received `trouter.connected` one second after `ConnectionTimeoutMilliseconds` fails with error 1 and status 50, and counts as a failure like any other (`0x1803F2A0C`, from `0x1803F3C04`).
+  The setting is offset `0x120` of the configuration, 30000 ms by default and no less than 5000 ms (`0x1803DFD59`, `0x1803E0520`); the loop wakes up when the setting runs out (the check runs when the loop does), and the `trouter.connected` handler (`0x1803EBC70`) clears the attempt's connecting flag (`0x1803EBFFE`).
+- No limit on the attempts was found in that loop.
+  `*Lib/Trouter/MaxReconnectCount` is read as an integer kept only when greater than 0 (`0x1801194BC`), 0 by default (`0x1801155E8`), and copied into offset `0xF4` of the client's configuration (`0x1803DFFE9`, -1 before that, `0x1803DFD0D`), which only slot `+0x20` of the configuration's vtable (`0x18090C920`, getter `0x1803E0390`) reads; no caller of that slot was identified, so its use was not recovered.
+- When an attempt fails with HTTP 401 (error 11 or 5 with status 401, from the two transports, `0x180400E80` and `0x180404F30`), the loop drops the token, keeps the response's `WWW-Authenticate` header (offset `0x150` of the client, from the connection's offset `0xF0`, `0x1803EB820`), and runs again at once (`0x1803F2670`, up to 10 times).
+  The first 401 after another kind of end clears the failures and does not wait; a 401 after a 401 counts as a failure.
+- Without a token the loop does not connect: it asks its host for one (`authReq`, slot 0 of the host interface, `0x1803D7690`, logged as `authtoken-request` with `requiresNewToken` when it had a token and `hasChallenges` when it kept a challenge).
+  It gives a request 60 seconds, and spaces the requests by the same backoff as the connection attempts, counting the requests since it last received a token; a token (`0x1803EE3D0`, logged as `authSet`) clears that count and starts the connection loop.
+- `TrouterModule`'s host (`0x180119D50`, then `0x18011B740`) asks the stack's token manager (service 21, slot `+0xA8`, `0x1801B73D0`) for the account's token, passing the token it last received when the client asks for a new one.
+  The manager returns its cached token unless it has none, or it was passed a token and its cached token is that one; then it raises `APIEVENT_SKYPE_TOKEN_REQUIRED_SLIMCORE` (279, `0x1801B771C`), which the session handler reports as `OnSkypeTokenRequired` (`0x1800C4C48`; the link from the event to that function was not traced).
+  `rdclientax.dll` handles every token request the same way (`DirectStreamStack::HandleTokenRequired`, `0x1805262C0`, logging the kind only, then `0x1803FC040`): it acquires a new Entra ID token for the DirectStream login and passes it to the stack with `UpdateToken`.
+  With the `UseRequestTokenApi` setting on, the host is asked through slot 1 with the request (`0x1803D78B0`, then `0x180119C30` and `0x18011B300`, which passes `TROUTER` to the token manager's slot `+0xB8`) instead.
+- The event `trouter.reconnect` (`0x1803EBC70`) takes exactly one argument; any other count is an error that drops the connection.
+  From an object argument it reads `target`, and for `host` also `url`; `0x1803F0B70` then asks the host to reconnect to the current connection's URL for `self`, to the configured connect URL for `global`, and to `url` for `host`, and does nothing for anything else.
+  The host (`0x1803D9E20`) stops the client and starts a new one with that URL (`0x1803DA868`).
 - The calling layer only takes note: its Trouter listener (`0x18022BD44`) marks Trouter as disconnected, and on `TrouterReconnected` refreshes its push registration.
   The call leg's event names include `TrouterDisconnected` and `TrouterUrlChanged` (`0x1804D1ED0`).
   No call end on a dropped connection was found, nor any new publication of the call's callback links; what a call does when the `surl` changes was not traced.
@@ -608,8 +628,11 @@ SRTP and SRTCP come from `ironrdp-srtp`, re-exported as `srtp`; besides the two 
 It offers both ` rtp sctp` and its RTP SSRCs; a tie goes to SCTP.
 Its connection errors carry a `ConnectFailure` with the disconnect reason Windows App reports: 516 when its 180-second connection timeout runs out, and 527 when the connect budget does.
 `ironrdp-directstream` exposes the disconnect reason table as `session::disconnect_reason`, which `CloseReason::disconnect_reason` applies to a terminated session, and reads the call leg's `end` callback with `ngc::CallEnd`, whose `result_code` applies the call end table.
-`Ic3Signaling` reports a call end through `Signaling::termination`, from the call leg's `end` callback or the conversation's `conversationEnd` callback, which `CallEnd` reads too; IronRDP neither rejoins on a 409 nor spares a 403 with subcode 6150.
-`trouter::Reconnect` schedules Trouter connection attempts as above, and `Ic3Signaling` reconnects a dropped Trouter connection on that schedule, with the login's token and no `epid`, and keeps reading the call's ends from the new connection; it does not publish new callback links when the `surl` changes.
+`Ic3Signaling` reports a call end through `Signaling::termination`, from the call leg's `end` callback or the conversation's `conversationEnd` callback, which `CallEnd` reads too; like Windows App it ends the session on a 409, and it does not spare a 403 with subcode 6150.
+`trouter::Reconnect` schedules Trouter connection attempts as above, and `Ic3Signaling` reconnects a dropped Trouter connection on that schedule, without an `epid`, and keeps reading the call's ends from the new connection; it does not publish new callback links when the `surl` changes.
+It gives each attempt `trouter::ATTEMPT_TIMEOUT` (31 seconds, `Ic3Config::trouter_attempt_timeout`) to receive `trouter.connected`.
+When the service refuses an attempt with HTTP 401, it asks its token source for a `TokenPurpose::Refresh` token, spacing the requests and bounding each by `trouter::TOKEN_REQUEST_TIMEOUT` as above, and connects with the new token.
+On `trouter.reconnect`, which `trouter::ReconnectTarget` reads, it replaces the connection with one to the named URL, starting again from the first attempt without a `ccid`, as its first connection does, and falls back to that URL on later reconnections.
 Before the data channel opens, `connect_session` then fails with a `ConnectFailure` carrying the terminated session's disconnect reason.
 After it opens, the connection's `termination` keeps the Trouter connection open, and `SessionChannel` fails the data channel's reads with `SessionTerminated`, which carries the disconnect reason.
 `spawn_video_receiver` decrypts and depacketizes the video and hands access units to a caller-supplied decoder, whose frames reach `MediaChannels`.
@@ -636,4 +659,6 @@ Once connected, the client reads RDP through `SessionChannel`, and a call end en
 - What the server does differently for DsGfx capability versions 1 and 2.
 - How the DirectStream library assigns the RTP packets of a media line to the receive stream of its label, and what it decodes when the line carries several RTP sources.
 - The names of the call states in which a bodiless `end` callback gives code 0 rather than 603 (IronRDP reads it as 603), which call ends the stack generates itself, and whether a `conversationEnd` callback's code and subcode reach the session-terminated event unchanged.
-- The use of `MaxReconnectCount`, what a call does when Trouter reconnects under another `surl`, and whether the reconnection refreshes the token.
+- The use of `MaxReconnectCount` (IronRDP sets no limit), what a call does when Trouter reconnects under another `surl`, and which endpoint ID the Trouter client sends as `epid` (IronRDP sends none).
+- Whether the client a `trouter.reconnect` event starts sends a cached `ccid` and falls back to the named URL or to the configured one on later reconnections, and what a `host` target without a `url` does (IronRDP ignores it).
+- What the conversation flag bit `0x40` at offset 1124 stands for, and whether anything reads the `Location` of a 409 `conversationEnd`.

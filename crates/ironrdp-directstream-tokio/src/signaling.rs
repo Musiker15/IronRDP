@@ -9,15 +9,16 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use ironrdp_directstream::ngc::{self, CallEnd, ConversationRequest};
 use ironrdp_directstream::session::{CloseReason, TokenPurpose};
 use ironrdp_directstream::trouter::{
-    CONNECTED_EVENT, ConnectRequest, ConnectionInfo, Frame, FrameKind, Reconnect, TrouterAuth, TrouterRequest,
+    self, CONNECTED_EVENT, ConnectRequest, ConnectionInfo, Frame, FrameKind, RECONNECT_EVENT, Reconnect,
+    ReconnectTarget, TrouterAuth, TrouterRequest,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::WebSocketStream;
-use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
-use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode};
+use tokio_tungstenite::tungstenite::{self as tungstenite, Message};
 use tracing::{debug, trace, warn};
 
 use crate::connect::{ConnectFailure, SessionAnswer, Signaling, StartSessionRequest};
@@ -53,6 +54,8 @@ pub struct Ic3Config {
     pub endpoint_id: String,
     /// How long to wait for the session host's answer once the conversation request is accepted.
     pub answer_timeout: Duration,
+    /// How long a Trouter connection attempt may take to receive its connection description.
+    pub trouter_attempt_timeout: Duration,
 }
 
 impl Ic3Config {
@@ -60,12 +63,13 @@ impl Ic3Config {
     pub fn windows_app_defaults(user_agent: impl Into<String>) -> Self {
         let user_agent = user_agent.into();
         Self {
-            trouter_url: ironrdp_directstream::trouter::DEFAULT_CONNECT_URL.to_owned(),
+            trouter_url: trouter::DEFAULT_CONNECT_URL.to_owned(),
             conversation_url: ngc::DEFAULT_CONVERSATION_URL.to_owned(),
             trouter_client: user_agent.clone(),
             user_agent,
             endpoint_id: uuid::Uuid::new_v4().to_string(),
             answer_timeout: Duration::from_secs(15),
+            trouter_attempt_timeout: trouter::ATTEMPT_TIMEOUT,
         }
     }
 }
@@ -77,7 +81,8 @@ impl Ic3Config {
 /// The call leg's `end` callback and the conversation's `conversationEnd` callback report the end of the session
 /// through [`Signaling::termination`], whose terminations keep the Trouter connection open after this value is
 /// dropped.
-/// A dropped Trouter connection is reconnected on the schedule of [`Reconnect`], with the login's token.
+/// A dropped Trouter connection is reconnected on the schedule of [`Reconnect`], with the login's token until the
+/// service refuses it, and a `trouter.reconnect` event replaces the connection with one to the URL it names.
 // UNTESTED: against the Microsoft calling service. Which authentication header the service expects from a
 // DirectStream client (an Entra ID bearer token or a Skype token from a token exchange) is not recovered; this driver
 // sends the Entra ID token as a bearer token.
@@ -85,7 +90,8 @@ pub struct Ic3Signaling {
     config: Ic3Config,
     http: reqwest::Client,
     connector: Arc<StreamConnector>,
-    tokens: TokenSource,
+    /// Shared with the Trouter connection, which asks for a new token when the service refuses its own.
+    tokens: Arc<Mutex<TokenSource>>,
     client_mri: Option<String>,
     token: Option<String>,
     trouter: Option<TrouterSession>,
@@ -120,9 +126,19 @@ struct TrouterDialer {
     token: String,
 }
 
+/// How a Trouter connection or connection attempt ended.
+enum TrouterEnd {
+    Failed,
+    /// The service refused the token with HTTP 401.
+    Unauthorized,
+    /// The service asked for a new connection with a `trouter.reconnect` event.
+    Reconnect(ReconnectTarget),
+}
+
 /// The Trouter connection's state that outlives each connection.
 struct TrouterLink {
     dialer: TrouterDialer,
+    tokens: Arc<Mutex<TokenSource>>,
     info: Arc<Mutex<ConnectionInfo>>,
     /// The call the Trouter connection reports the end of.
     call_id: Arc<Mutex<Option<String>>>,
@@ -146,7 +162,7 @@ impl Ic3Signaling {
             config,
             http,
             connector: Arc::new(connector),
-            tokens,
+            tokens: Arc::new(Mutex::new(tokens)),
             client_mri: None,
             token: None,
             trouter: None,
@@ -169,17 +185,21 @@ impl Ic3Signaling {
             connector: Arc::clone(&self.connector),
             token: token.to_owned(),
         };
-        let (socket, info) = dialer.connect(&self.config.trouter_url, 1, None).await?;
+        let (socket, info) = dialer
+            .connect(&self.config.trouter_url, 1, None)
+            .await
+            .map_err(|(_, error)| error)?;
         let info = Arc::new(Mutex::new(info));
         let (requests_tx, requests_rx) = mpsc::channel(32);
         let link = TrouterLink {
             dialer,
+            tokens: Arc::clone(&self.tokens),
             info: Arc::clone(&info),
             call_id: Arc::clone(&self.call_id),
             terminator: self.terminator.clone(),
             requests: requests_tx,
         };
-        let task = tokio::spawn(link.run(socket));
+        let task = tokio::spawn(link.run(socket, self.config.trouter_url.clone()));
         Ok(TrouterSession {
             info,
             requests: requests_rx,
@@ -189,13 +209,37 @@ impl Ic3Signaling {
 }
 
 impl TrouterDialer {
-    /// Opens a Trouter connection to `url` and waits for its description.
+    /// Opens a Trouter connection to `url` and waits for its description, for no longer than the attempt timeout.
     async fn connect(
         &self,
         url: &str,
         attempt: u32,
         ccid: Option<&str>,
-    ) -> io::Result<(TrouterSocket, ConnectionInfo)> {
+    ) -> Result<(TrouterSocket, ConnectionInfo), (TrouterEnd, io::Error)> {
+        match tokio::time::timeout(self.config.trouter_attempt_timeout, self.attempt(url, attempt, ccid)).await {
+            Ok(Ok(connection)) => Ok(connection),
+            Ok(Err(tungstenite::Error::Http(response))) if response.status() == StatusCode::UNAUTHORIZED => Err((
+                TrouterEnd::Unauthorized,
+                io::Error::new(io::ErrorKind::PermissionDenied, "Trouter refused the token"),
+            )),
+            Ok(Err(tungstenite::Error::Io(error))) => Err((TrouterEnd::Failed, error)),
+            Ok(Err(error)) => Err((TrouterEnd::Failed, io::Error::other(error))),
+            Err(_) => Err((
+                TrouterEnd::Failed,
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Trouter did not describe the connection in time",
+                ),
+            )),
+        }
+    }
+
+    async fn attempt(
+        &self,
+        url: &str,
+        attempt: u32,
+        ccid: Option<&str>,
+    ) -> Result<(TrouterSocket, ConnectionInfo), tungstenite::Error> {
         let correlation_id = uuid::Uuid::new_v4().to_string();
         let request = ConnectRequest {
             url,
@@ -221,27 +265,21 @@ impl TrouterDialer {
             ws_request.headers_mut().insert(name, value);
         }
         let stream = (self.connector)(host, port).await?;
-        let (mut socket, _) = tokio_tungstenite::client_async(ws_request, stream)
-            .await
-            .map_err(io::Error::other)?;
+        let (mut socket, _) = tokio_tungstenite::client_async(ws_request, stream).await?;
 
         // The service describes the connection in its first event.
         let info = loop {
             let message = socket
                 .next()
                 .await
-                .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "Trouter closed before connecting"))?
-                .map_err(io::Error::other)?;
+                .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "Trouter closed before connecting"))??;
             let Message::Text(text) = message else {
                 continue;
             };
             let frame = Frame::parse(text.as_str()).map_err(io::Error::other)?;
             match frame.kind {
                 FrameKind::Heartbeat => {
-                    socket
-                        .send(Message::text(Frame::heartbeat().encode()))
-                        .await
-                        .map_err(io::Error::other)?;
+                    socket.send(Message::text(Frame::heartbeat().encode())).await?;
                 }
                 FrameKind::Event => {
                     let (name, args) = frame.as_event().map_err(io::Error::other)?;
@@ -262,21 +300,45 @@ impl TrouterDialer {
 }
 
 impl TrouterLink {
-    /// Serves the Trouter connection, and reconnects it whenever it drops.
+    /// Serves the Trouter connection, and reconnects it whenever it ends.
     #[expect(
         clippy::infinite_loop,
         reason = "the task serves the connection until the last holder of its handle aborts it"
     )]
-    async fn run(self, mut socket: TrouterSocket) {
+    async fn run(mut self, mut socket: TrouterSocket, mut current_url: String) {
         let mut reconnect = Reconnect::default();
         let mut attempt = 1;
         let mut started = Instant::now();
+        // The configured connect URL; a `trouter.reconnect` event replaces it.
+        let mut connect_url = self.dialer.config.trouter_url.clone();
         loop {
-            self.serve(&mut socket).await;
+            let mut end = self.serve(&mut socket).await;
             let _ = socket.send(Message::text(Frame::close().encode())).await;
+            // Whether the next attempt is the first of a new connection, as after a `trouter.reconnect` event.
+            let mut fresh = false;
             socket = loop {
                 let [low, high, ..] = uuid::Uuid::new_v4().into_bytes();
-                let delay = reconnect.next_delay(started.elapsed(), u16::from_le_bytes([low, high]));
+                let random = u16::from_le_bytes([low, high]);
+                let delay = match end {
+                    TrouterEnd::Failed => reconnect.next_delay(started.elapsed(), random),
+                    TrouterEnd::Unauthorized => {
+                        let delay = reconnect.next_delay_unauthorized(started.elapsed(), random);
+                        self.refresh_token().await;
+                        delay
+                    }
+                    TrouterEnd::Reconnect(target) => {
+                        // The client replaces its connection with a new one, which starts from the first attempt.
+                        connect_url = match target {
+                            ReconnectTarget::Current => current_url.clone(),
+                            ReconnectTarget::Configured => self.dialer.config.trouter_url.clone(),
+                            ReconnectTarget::Url(url) => url,
+                        };
+                        reconnect = Reconnect::default();
+                        attempt = 0;
+                        fresh = true;
+                        Duration::ZERO
+                    }
+                };
                 debug!(
                     ?delay,
                     failures = reconnect.failures(),
@@ -289,26 +351,59 @@ impl TrouterLink {
                 let now = SystemTime::now()
                     .duration_since(SystemTime::UNIX_EPOCH)
                     .map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX));
-                let url = reconnect.url(&self.dialer.config.trouter_url, &previous, now);
-                // UNTESTED: that the service accepts the login's token for as long as the session lasts, and that it
-                // delivers the call's callbacks to the new connection when it gives that connection another `surl`.
-                match self.dialer.connect(url, attempt, Some(&previous.ccid)).await {
+                let (url, ccid) = if fresh {
+                    (connect_url.as_str(), None)
+                } else {
+                    (
+                        reconnect.url(&connect_url, &previous, now),
+                        Some(previous.ccid.as_str()),
+                    )
+                };
+                // UNTESTED: that the service delivers the call's callbacks to the new connection when it gives that
+                // connection another `surl`.
+                match self.dialer.connect(url, attempt, ccid).await {
                     Ok((socket, info)) => {
                         if info.surl != previous.surl {
                             // The call's callback links still name the previous `surl`.
                             warn!(previous = %previous.surl, surl = %info.surl, "Trouter reconnected under another surl");
                         }
+                        current_url = url.to_owned();
                         *self.info.lock().unwrap_or_else(PoisonError::into_inner) = info;
                         break socket;
                     }
-                    Err(error) => debug!(%error, attempt, "Trouter connection attempt failed"),
+                    Err((attempt_end, error)) => {
+                        debug!(%error, attempt, "Trouter connection attempt failed");
+                        end = attempt_end;
+                    }
                 }
             };
         }
     }
 
+    /// Asks the token source for a new token until it gives one, spacing the requests as the Windows App client does.
+    // UNTESTED: the spacing and the timeout of token requests that fail.
+    async fn refresh_token(&mut self) {
+        let mut requests = 0;
+        loop {
+            let requested = Instant::now();
+            let token = (self.tokens.lock().unwrap_or_else(PoisonError::into_inner))(TokenPurpose::Refresh);
+            match tokio::time::timeout(trouter::TOKEN_REQUEST_TIMEOUT, token).await {
+                Ok(Ok(token)) => {
+                    self.dialer.token = token;
+                    return;
+                }
+                Ok(Err(error)) => debug!(%error, "No new token for Trouter"),
+                Err(_) => debug!("No new token for Trouter in time"),
+            }
+            let [low, high, ..] = uuid::Uuid::new_v4().into_bytes();
+            let spacing = Reconnect::backoff(requests, u16::from_le_bytes([low, high]));
+            requests = requests.saturating_add(1);
+            tokio::time::sleep(spacing.saturating_sub(requested.elapsed())).await;
+        }
+    }
+
     /// Answers the requests of one Trouter connection until it ends, reporting the end of the call.
-    async fn serve(&self, socket: &mut TrouterSocket) {
+    async fn serve(&self, socket: &mut TrouterSocket) -> TrouterEnd {
         while let Some(message) = socket.next().await {
             let text = match message {
                 Ok(Message::Text(text)) => text,
@@ -320,6 +415,29 @@ impl TrouterLink {
             };
             let reply = match frame.kind {
                 FrameKind::Heartbeat => Some(Frame::heartbeat()),
+                FrameKind::Event => {
+                    let Ok((name, args)) = frame.as_event() else {
+                        continue;
+                    };
+                    if name != RECONNECT_EVENT {
+                        trace!(%name, "Ignoring a Trouter event");
+                        continue;
+                    }
+                    match ReconnectTarget::from_event_args(&args) {
+                        Ok(Some(target)) => {
+                            debug!(?target, "Trouter asked for a new connection");
+                            return TrouterEnd::Reconnect(target);
+                        }
+                        Ok(None) => {
+                            trace!(?args, "Ignoring a Trouter reconnection to another target");
+                            continue;
+                        }
+                        Err(error) => {
+                            debug!(%error, "Malformed Trouter reconnection");
+                            break;
+                        }
+                    }
+                }
                 FrameKind::Message | FrameKind::Json => match TrouterRequest::from_json(&frame.data) {
                     Ok(request) => {
                         let reply = request.respond(200, "");
@@ -363,12 +481,13 @@ impl TrouterLink {
                 break;
             }
         }
+        TrouterEnd::Failed
     }
 }
 
 impl Signaling for Ic3Signaling {
     fn acquire_token(&mut self, purpose: TokenPurpose) -> impl Future<Output = io::Result<String>> + Send {
-        (self.tokens)(purpose)
+        (self.tokens.lock().unwrap_or_else(PoisonError::into_inner))(purpose)
     }
 
     async fn login(&mut self, client_mri: Option<&str>, token: &str, _ic3_ring: &str) -> io::Result<()> {

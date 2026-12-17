@@ -2708,7 +2708,9 @@ pub fn directstream_signaling_parse(data: &[u8]) {
     use ironrdp_directstream::orchestration::{self, ClientSettings, ServerCapabilities};
     use ironrdp_directstream::pin::{CertificatePin, Fingerprint};
     use ironrdp_directstream::sdp::{DataAnswer, DataProtocol, DataProtocols, IceCandidate, SessionDescription};
-    use ironrdp_directstream::trouter::{ConnectionInfo, DEFAULT_CONNECT_URL, Frame, Reconnect, TrouterRequest};
+    use ironrdp_directstream::trouter::{
+        ConnectionInfo, DEFAULT_CONNECT_URL, Frame, Reconnect, ReconnectTarget, TrouterRequest,
+    };
 
     let Some((&selector, rest)) = data.split_first() else {
         return;
@@ -2743,6 +2745,10 @@ pub fn directstream_signaling_parse(data: &[u8]) {
                 if let Some(answer) = ngc::find_sdp_answer(&value) {
                     let _ = DataAnswer::from_sdp(answer);
                 }
+                if let serde_json::Value::Array(args) = &value {
+                    let _ = ReconnectTarget::from_event_args(args);
+                }
+                let _ = ReconnectTarget::from_event_args(core::slice::from_ref(&value));
             }
             let _ = TrouterRequest::from_json(text);
             let _ = ngc::callback_name(text, "call");

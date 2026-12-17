@@ -18,7 +18,7 @@ use ironrdp_directstream::pin::CertificatePin;
 use ironrdp_directstream::sdp::{DataProtocol, DataProtocols, DataSsrcs};
 use ironrdp_directstream::session::{CloseReason, SessionConfig, TokenPurpose};
 use ironrdp_directstream::srtp::{DtlsSide, SrtpProfile, SrtpSender};
-use ironrdp_directstream::trouter::{CONNECTED_EVENT, Frame, FrameKind};
+use ironrdp_directstream::trouter::{CONNECTED_EVENT, Frame, FrameKind, RECONNECT_EVENT};
 use ironrdp_directstream::xdata::{DATA_PAYLOAD_TYPE, RTX_PAYLOAD_TYPE, is_data_rtp};
 use ironrdp_directstream_tokio::{
     ConnectFailure, ConnectOptions, DataChannel, DatagramTransport, DtlsAssociation, DtlsIdentity, Ic3Config,
@@ -34,7 +34,8 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::tungstenite::http::StatusCode;
 
 const LOOPBACK: &str = "127.0.0.1:0";
 pub(crate) const DEADLINE: Duration = Duration::from_secs(10);
@@ -890,7 +891,29 @@ enum ServiceEvent {
     ConversationEnd(String),
     /// Drops the Trouter connection without closing it, then describes the client's next connection with this `surl`.
     DropTrouter(&'static str),
+    /// Drops the Trouter connection, refuses the client's next connection with HTTP 401, then describes the one after
+    /// with this `surl`.
+    RefuseTrouter(&'static str),
+    /// Drops the Trouter connection, never describes the client's next connection, then describes the one after with
+    /// this `surl`.
+    StallTrouter(&'static str),
+    /// Sends a `trouter.reconnect` event with these arguments, then describes the client's next connection with this
+    /// `surl`.
+    ReconnectTrouter(Value, &'static str),
 }
+
+/// How the loopback calling service takes a Trouter connection.
+enum TrouterAccept {
+    /// Accepts it and describes it.
+    Describe(Value),
+    /// Accepts it and never describes it.
+    Stall,
+    /// Refuses it with HTTP 401.
+    Refuse,
+}
+
+/// The request target, `X-ConnectionAttempts` and `Authorization` of a Trouter connection's handshake.
+type Handshake = (String, String, String);
 
 /// A calling service on loopback: its Trouter WebSockets run over in-memory streams, and its conversation endpoint
 /// answers one conversation request over TCP.
@@ -898,8 +921,10 @@ struct LoopbackCallingService {
     events: mpsc::UnboundedSender<ServiceEvent>,
     /// Completes with the session host's side of the data channel, when the service answered.
     conversation: JoinHandle<io::Result<Option<JoinHandle<io::Result<DataChannel>>>>>,
-    /// Completes, once `events` closes, with the request target and `X-ConnectionAttempts` of each Trouter connection.
-    trouter: JoinHandle<io::Result<Vec<(String, String)>>>,
+    /// Completes, once `events` closes, with the handshake of each Trouter connection.
+    trouter: JoinHandle<io::Result<Vec<Handshake>>>,
+    /// What the client asked its token source for.
+    tokens: Arc<Mutex<Vec<TokenPurpose>>>,
 }
 
 impl LoopbackCallingService {
@@ -917,7 +942,17 @@ impl LoopbackCallingService {
                 Ok(client)
             })
         });
-        let tokens: TokenSource = Box::new(|_| Box::pin(async { Ok("ic3-token".to_owned()) }));
+        // The source hands out `token-1`, `token-2`, and so on.
+        let purposes = Arc::new(Mutex::new(Vec::new()));
+        let tokens: TokenSource = {
+            let purposes = Arc::clone(&purposes);
+            Box::new(move |purpose| {
+                let mut purposes = purposes.lock().expect("token purposes");
+                purposes.push(purpose);
+                let token = format!("token-{}", purposes.len());
+                Box::pin(async move { Ok(token) })
+            })
+        };
         let listener = TcpListener::bind(LOOPBACK).await.expect("listener");
         let config = Ic3Config {
             trouter_url: "https://trouter.test/v3/c".to_owned(),
@@ -926,6 +961,7 @@ impl LoopbackCallingService {
             trouter_client: "test".to_owned(),
             endpoint_id: "endpoint".to_owned(),
             answer_timeout: DEADLINE,
+            trouter_attempt_timeout: Duration::from_secs(1),
         };
 
         let (call_id_tx, call_id) = oneshot::channel::<String>();
@@ -987,7 +1023,12 @@ impl LoopbackCallingService {
             let mut handshakes = Vec::new();
             let mut surl = SURL;
             let description = |surl: &str, ccid: &str| json!({"id": "conn", "surl": surl, "reconnectUrl": "https://trouter.test/r", "ccid": ccid, "se": expiry});
-            let mut socket = accept_trouter(&mut handshakes, &mut streams, description(surl, "ccid")).await?;
+            let mut socket = accept_trouter(
+                &mut handshakes,
+                &mut streams,
+                TrouterAccept::Describe(description(surl, "ccid")),
+            )
+            .await?;
             let call_id = call_id.await.map_err(io::Error::other)?;
             let mut request_id = 0;
             loop {
@@ -1004,7 +1045,31 @@ impl LoopbackCallingService {
                             Some(ServiceEvent::DropTrouter(next_surl)) => {
                                 drop(socket);
                                 surl = next_surl;
-                                socket = accept_trouter(&mut handshakes, &mut streams, description(surl, "ccid-2")).await?;
+                                socket = accept_trouter(&mut handshakes, &mut streams, TrouterAccept::Describe(description(surl, "ccid-2"))).await?;
+                                continue;
+                            }
+                            Some(ServiceEvent::RefuseTrouter(next_surl)) => {
+                                drop(socket);
+                                if accept_trouter(&mut handshakes, &mut streams, TrouterAccept::Refuse).await.is_ok() {
+                                    return Err(io::Error::other("the refused Trouter handshake succeeded"));
+                                }
+                                surl = next_surl;
+                                socket = accept_trouter(&mut handshakes, &mut streams, TrouterAccept::Describe(description(surl, "ccid-2"))).await?;
+                                continue;
+                            }
+                            Some(ServiceEvent::StallTrouter(next_surl)) => {
+                                drop(socket);
+                                // The stalled connection stays open until the client gives up on it.
+                                let _stalled = accept_trouter(&mut handshakes, &mut streams, TrouterAccept::Stall).await?;
+                                surl = next_surl;
+                                socket = accept_trouter(&mut handshakes, &mut streams, TrouterAccept::Describe(description(surl, "ccid-2"))).await?;
+                                continue;
+                            }
+                            Some(ServiceEvent::ReconnectTrouter(args, next_surl)) => {
+                                let reconnect = Frame::event(None, RECONNECT_EVENT, &[args]);
+                                socket.send(Message::text(reconnect.encode())).await.map_err(io::Error::other)?;
+                                surl = next_surl;
+                                socket = accept_trouter(&mut handshakes, &mut streams, TrouterAccept::Describe(description(surl, "ccid-2"))).await?;
                                 continue;
                             }
                         };
@@ -1042,39 +1107,55 @@ impl LoopbackCallingService {
                 events,
                 conversation,
                 trouter,
+                tokens: purposes,
             },
         )
     }
 }
 
-/// Accepts the client's next Trouter connection and sends it `description`, recording the request target and
-/// `X-ConnectionAttempts` of its handshake.
+/// Takes the client's next Trouter connection as `accept` says, recording its handshake.
+///
+/// A refused connection ends with an error.
 async fn accept_trouter(
-    handshakes: &mut Vec<(String, String)>,
+    handshakes: &mut Vec<Handshake>,
     streams: &mut mpsc::UnboundedReceiver<DuplexStream>,
-    description: Value,
+    accept: TrouterAccept,
 ) -> io::Result<WebSocketStream<DuplexStream>> {
     let stream = streams
         .recv()
         .await
         .ok_or_else(|| io::Error::other("no Trouter connection"))?;
+    let refuse = matches!(accept, TrouterAccept::Refuse);
     let mut socket = tokio_tungstenite::accept_hdr_async(stream, |request: &Request, response: Response| {
-        let attempts = request
-            .headers()
-            .get("X-ConnectionAttempts")
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default()
-            .to_owned();
-        handshakes.push((request.uri().to_string(), attempts));
+        let header = |name: &str| {
+            request
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        handshakes.push((
+            request.uri().to_string(),
+            header("X-ConnectionAttempts"),
+            header("Authorization"),
+        ));
+        if refuse {
+            let mut refusal = ErrorResponse::new(None);
+            *refusal.status_mut() = StatusCode::UNAUTHORIZED;
+            return Err(refusal);
+        }
         Ok(response)
     })
     .await
     .map_err(io::Error::other)?;
-    let connected = Frame::event(Some(1), CONNECTED_EVENT, &[description]);
-    socket
-        .send(Message::text(connected.encode()))
-        .await
-        .map_err(io::Error::other)?;
+    if let TrouterAccept::Describe(description) = accept {
+        let connected = Frame::event(Some(1), CONNECTED_EVENT, &[description]);
+        socket
+            .send(Message::text(connected.encode()))
+            .await
+            .map_err(io::Error::other)?;
+    }
     Ok(socket)
 }
 
@@ -1136,15 +1217,33 @@ async fn a_call_end_after_the_channel_opened_fails_its_reads_once_the_signalling
 // oracle: mutant dropped Trouter connection not reconnected; reconnection to the connect URL; reconnection under the first attempt number
 #[tokio::test]
 async fn a_call_end_after_the_trouter_connection_dropped_still_ends_the_session() {
+    let (handshakes, tokens) =
+        end_after_trouter_event(ServiceEvent::DropTrouter("https://trouter.test/v4/f/other")).await;
+
+    assert_eq!(
+        handshakes,
+        [
+            handshake("/v3/c", 1, "token-1"),
+            handshake("/r?ccid=ccid", 2, "token-1")
+        ]
+    );
+    assert_eq!(tokens, [TokenPurpose::InitialLogin]);
+}
+
+/// The handshake the loopback calling service records for a Trouter connection.
+fn handshake(target: &str, attempt: u32, token: &str) -> Handshake {
+    (target.to_owned(), attempt.to_string(), format!("Bearer {token}"))
+}
+
+/// Opens a session through the loopback calling service, has the service act on its Trouter connection, then ends
+/// the call, and returns the service's record of the Trouter handshakes once the session ended.
+async fn end_after_trouter_event(event: ServiceEvent) -> (Vec<Handshake>, Vec<TokenPurpose>) {
     let host = identity();
     let (mut signaling, service) = LoopbackCallingService::start(Some(host.clone())).await;
     let (mut channel, _host_channel) = open_session(&mut signaling, &host, service.conversation).await;
     drop(signaling);
 
-    service
-        .events
-        .send(ServiceEvent::DropTrouter("https://trouter.test/v4/f/other"))
-        .expect("calling service");
+    service.events.send(event).expect("calling service");
     service
         .events
         .send(ServiceEvent::CallEnd(
@@ -1155,13 +1254,61 @@ async fn a_call_end_after_the_trouter_connection_dropped_still_ends_the_session(
 
     drop(service.events);
     let handshakes = service.trouter.await.expect("Trouter task").expect("Trouter");
+    let tokens = service.tokens.lock().expect("token purposes").clone();
+    (handshakes, tokens)
+}
+
+// oracle: reference Windows App 2.0.1750.0 DirectStream.dll and 2.0.1747.0 rdclientax.dll as recorded in crates/ironrdp-directstream/PROTOCOL.md §Trouter push channel
+// oracle: mutant refused token reused
+#[tokio::test]
+async fn a_trouter_connection_refused_with_401_reconnects_with_a_new_token() {
+    let (handshakes, tokens) =
+        end_after_trouter_event(ServiceEvent::RefuseTrouter("https://trouter.test/v4/f/other")).await;
+
     assert_eq!(
         handshakes,
         [
-            ("/v3/c".to_owned(), "1".to_owned()),
-            ("/r?ccid=ccid".to_owned(), "2".to_owned())
+            handshake("/v3/c", 1, "token-1"),
+            handshake("/r?ccid=ccid", 2, "token-1"),
+            handshake("/r?ccid=ccid", 3, "token-2"),
         ]
     );
+    assert_eq!(tokens, [TokenPurpose::InitialLogin, TokenPurpose::Refresh]);
+}
+
+// oracle: reference Windows App 2.0.1750.0 DirectStream.dll as recorded in crates/ironrdp-directstream/PROTOCOL.md §Trouter push channel
+// oracle: mutant Trouter attempt never times out
+#[tokio::test]
+async fn a_trouter_connection_attempt_that_is_never_described_times_out() {
+    let (handshakes, tokens) =
+        end_after_trouter_event(ServiceEvent::StallTrouter("https://trouter.test/v4/f/other")).await;
+
+    assert_eq!(
+        handshakes,
+        [
+            handshake("/v3/c", 1, "token-1"),
+            handshake("/r?ccid=ccid", 2, "token-1"),
+            handshake("/r?ccid=ccid", 3, "token-1"),
+        ]
+    );
+    assert_eq!(tokens, [TokenPurpose::InitialLogin]);
+}
+
+// oracle: reference Windows App 2.0.1750.0 DirectStream.dll as recorded in crates/ironrdp-directstream/PROTOCOL.md §Trouter push channel
+// oracle: mutant trouter.reconnect ignored; named URL replaced by the configured one; previous ccid kept; attempt count kept
+#[tokio::test]
+async fn a_trouter_reconnect_event_moves_the_connection_to_the_named_url() {
+    let (handshakes, tokens) = end_after_trouter_event(ServiceEvent::ReconnectTrouter(
+        json!({"target": "host", "url": "https://trouter.test/h"}),
+        "https://trouter.test/v4/f/other",
+    ))
+    .await;
+
+    assert_eq!(
+        handshakes,
+        [handshake("/v3/c", 1, "token-1"), handshake("/h", 1, "token-1")]
+    );
+    assert_eq!(tokens, [TokenPurpose::InitialLogin]);
 }
 
 // oracle: reference Windows App 2.0.1750.0 DirectStream.dll and 2.0.1747.0 rdclientax.dll as recorded in crates/ironrdp-directstream/PROTOCOL.md §When the connection fails

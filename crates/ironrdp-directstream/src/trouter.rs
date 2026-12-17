@@ -19,8 +19,17 @@ pub const DEFAULT_CONNECT_URL: &str = "https://go.trouter.teams.microsoft.com/v3
 /// Event carrying the connection description.
 pub const CONNECTED_EVENT: &str = "trouter.connected";
 
-/// Event telling the client to reconnect.
+/// Event telling the client to reconnect; [`ReconnectTarget`] reads its argument.
 pub const RECONNECT_EVENT: &str = "trouter.reconnect";
+
+/// How long a connection attempt may take to receive [`CONNECTED_EVENT`].
+///
+/// The Windows App client fails an attempt once a second has passed beyond its `ConnectionTimeoutMilliseconds`
+/// setting, 30000 ms by default.
+pub const ATTEMPT_TIMEOUT: Duration = Duration::from_millis(31_000);
+
+/// How long the client waits for the token it asked for after the service refused the previous one.
+pub const TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Largest registration description the client sends.
 pub const MAX_REGISTRATION_LEN: usize = 1500;
@@ -417,10 +426,14 @@ impl ConnectionInfo {
 /// failure, and the next attempt waits for a delay that doubles with each failure in a row, from one second up to two
 /// minutes, moved by up to half of itself either way.
 /// One that ends later clears the failures, and the next attempt starts at once.
+/// An attempt the service refuses with HTTP 401 waits for a new token and then starts at once, with the failures
+/// cleared, unless the attempt before it was refused with 401 too.
 /// The schedule never gives up.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Reconnect {
     failures: u32,
+    /// Whether the last attempt was refused with HTTP 401.
+    unauthorized: bool,
 }
 
 impl Reconnect {
@@ -439,23 +452,47 @@ impl Reconnect {
         self.failures
     }
 
-    /// Records the end of a connection or connection attempt that started `lasted` ago, and returns how long to wait
-    /// before the next attempt.
+    /// The delay after `failures` failures in a row: `1000 << failures` ms, and 120000 ms from seven failures on,
+    /// moved by `random`.
     ///
     /// Only the low 10 bits of `random` count: they move the delay from half of it (0) to just under one and a half
     /// times it (`0x3FF`).
-    pub fn next_delay(&mut self, lasted: Duration, random: u16) -> Duration {
-        if Self::QUICK_FAILURE <= lasted {
-            self.failures = 0;
-            return Duration::ZERO;
-        }
-        let base: i64 = match self.failures {
+    /// The client spaces its token requests the same way, counting the requests since it last received a token.
+    pub fn backoff(failures: u32, random: u16) -> Duration {
+        let base: i64 = match failures {
             failures @ 0..7 => 1000 << failures,
             _ => 120_000,
         };
         let delay = base + base * (i64::from(random & 0x3FF) - 512) / 1024;
-        self.failures = self.failures.saturating_add(1);
         Duration::from_millis(u64::try_from(delay).unwrap_or(0))
+    }
+
+    /// Records the end of a connection or connection attempt that started `lasted` ago, and returns how long to wait
+    /// before the next attempt.
+    pub fn next_delay(&mut self, lasted: Duration, random: u16) -> Duration {
+        self.unauthorized = false;
+        self.failure_delay(lasted, random)
+    }
+
+    /// Records a connection attempt that started `lasted` ago and that the service refused with HTTP 401, and returns
+    /// how long to wait, once a new token arrived, before the next attempt.
+    pub fn next_delay_unauthorized(&mut self, lasted: Duration, random: u16) -> Duration {
+        if core::mem::replace(&mut self.unauthorized, true) {
+            self.failure_delay(lasted, random)
+        } else {
+            self.failures = 0;
+            Duration::ZERO
+        }
+    }
+
+    fn failure_delay(&mut self, lasted: Duration, random: u16) -> Duration {
+        if Self::QUICK_FAILURE <= lasted {
+            self.failures = 0;
+            return Duration::ZERO;
+        }
+        let delay = Self::backoff(self.failures, random);
+        self.failures = self.failures.saturating_add(1);
+        delay
     }
 
     /// The URL of the next attempt, to which [`ConnectRequest::websocket_url`] adds the previous connection's `ccid`.
@@ -480,6 +517,41 @@ impl Reconnect {
         } else {
             url
         }
+    }
+}
+
+/// Where a [`RECONNECT_EVENT`] sends the client, which then replaces its connection with a new one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReconnectTarget {
+    /// `self`: the URL of the current connection.
+    Current,
+    /// `global`: the configured connect URL.
+    Configured,
+    /// `host`: the URL the event names in `url`.
+    Url(String),
+}
+
+impl ReconnectTarget {
+    /// Reads the arguments of a [`RECONNECT_EVENT`].
+    ///
+    /// The event carries one object whose `target` names where to go.
+    /// Anything but a single argument is an error, for which the Windows App client drops the connection.
+    /// An argument that is not an object, another target, or a `host` target without a string `url` asks for
+    /// nothing.
+    pub fn from_event_args(args: &[Value]) -> Result<Option<Self>, TrouterError> {
+        let [argument] = args else {
+            return Err(TrouterError::MissingProperty("args"));
+        };
+        let target = argument.get("target").and_then(Value::as_str);
+        Ok(match target {
+            Some("self") => Some(Self::Current),
+            Some("global") => Some(Self::Configured),
+            Some("host") => argument
+                .get("url")
+                .and_then(Value::as_str)
+                .map(|url| Self::Url(url.to_owned())),
+            _ => None,
+        })
     }
 }
 
