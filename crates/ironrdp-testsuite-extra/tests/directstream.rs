@@ -819,7 +819,7 @@ async fn connect_session_ends_when_signalling_ends_the_session_before_the_channe
     signaling.end_on_start = Some(0x8453_0011);
     let mut config = session_config(None);
     // A connect that misses the end gives up on its budget instead.
-    config.connect_timeout = Duration::from_millis(300);
+    config.connect_timeout = Duration::from_secs(5);
 
     let error = connect_session(&mut signaling, config, &identity(), ConnectOptions::default())
         .await
@@ -931,7 +931,8 @@ impl LoopbackCallingService {
     /// Starts the service and the signalling that uses it.
     ///
     /// The service answers with `host`'s SDP answer when given, and leaves the call unanswered otherwise.
-    async fn start(host: Option<DtlsIdentity>) -> (Ic3Signaling, Self) {
+    /// The client gives up on a Trouter connection that is not described within `trouter_attempt_timeout`.
+    async fn start(host: Option<DtlsIdentity>, trouter_attempt_timeout: Duration) -> (Ic3Signaling, Self) {
         let (streams_tx, mut streams) = mpsc::unbounded_channel::<DuplexStream>();
         let connector: StreamConnector = Box::new(move |_host, _port| {
             let (client, server) = tokio::io::duplex(1 << 16);
@@ -961,7 +962,7 @@ impl LoopbackCallingService {
             trouter_client: "test".to_owned(),
             endpoint_id: "endpoint".to_owned(),
             answer_timeout: DEADLINE,
-            trouter_attempt_timeout: Duration::from_secs(1),
+            trouter_attempt_timeout,
         };
 
         let (call_id_tx, call_id) = oneshot::channel::<String>();
@@ -1163,7 +1164,7 @@ async fn accept_trouter(
 // oracle: mutant Trouter requests not checked for the call's end; connect_session not watching the termination while connecting
 #[tokio::test]
 async fn a_call_end_before_the_answer_fails_the_connection_with_the_mapped_reason() {
-    let (mut signaling, service) = LoopbackCallingService::start(None).await;
+    let (mut signaling, service) = LoopbackCallingService::start(None, DEADLINE).await;
     service
         .events
         .send(ServiceEvent::CallEnd(
@@ -1199,7 +1200,7 @@ async fn a_call_end_before_the_answer_fails_the_connection_with_the_mapped_reaso
 #[tokio::test]
 async fn a_call_end_after_the_channel_opened_fails_its_reads_once_the_signalling_is_gone() {
     let host = identity();
-    let (mut signaling, service) = LoopbackCallingService::start(Some(host.clone())).await;
+    let (mut signaling, service) = LoopbackCallingService::start(Some(host.clone()), DEADLINE).await;
     let (mut channel, _host_channel) = open_session(&mut signaling, &host, service.conversation).await;
     // The client keeps only the connection.
     drop(signaling);
@@ -1218,7 +1219,7 @@ async fn a_call_end_after_the_channel_opened_fails_its_reads_once_the_signalling
 #[tokio::test]
 async fn a_call_end_after_the_trouter_connection_dropped_still_ends_the_session() {
     let (handshakes, tokens) =
-        end_after_trouter_event(ServiceEvent::DropTrouter("https://trouter.test/v4/f/other")).await;
+        end_after_trouter_event(ServiceEvent::DropTrouter("https://trouter.test/v4/f/other"), DEADLINE).await;
 
     assert_eq!(
         handshakes,
@@ -1237,9 +1238,12 @@ fn handshake(target: &str, attempt: u32, token: &str) -> Handshake {
 
 /// Opens a session through the loopback calling service, has the service act on its Trouter connection, then ends
 /// the call, and returns the service's record of the Trouter handshakes once the session ended.
-async fn end_after_trouter_event(event: ServiceEvent) -> (Vec<Handshake>, Vec<TokenPurpose>) {
+async fn end_after_trouter_event(
+    event: ServiceEvent,
+    trouter_attempt_timeout: Duration,
+) -> (Vec<Handshake>, Vec<TokenPurpose>) {
     let host = identity();
-    let (mut signaling, service) = LoopbackCallingService::start(Some(host.clone())).await;
+    let (mut signaling, service) = LoopbackCallingService::start(Some(host.clone()), trouter_attempt_timeout).await;
     let (mut channel, _host_channel) = open_session(&mut signaling, &host, service.conversation).await;
     drop(signaling);
 
@@ -1263,7 +1267,7 @@ async fn end_after_trouter_event(event: ServiceEvent) -> (Vec<Handshake>, Vec<To
 #[tokio::test]
 async fn a_trouter_connection_refused_with_401_reconnects_with_a_new_token() {
     let (handshakes, tokens) =
-        end_after_trouter_event(ServiceEvent::RefuseTrouter("https://trouter.test/v4/f/other")).await;
+        end_after_trouter_event(ServiceEvent::RefuseTrouter("https://trouter.test/v4/f/other"), DEADLINE).await;
 
     assert_eq!(
         handshakes,
@@ -1280,8 +1284,11 @@ async fn a_trouter_connection_refused_with_401_reconnects_with_a_new_token() {
 // oracle: mutant Trouter attempt never times out
 #[tokio::test]
 async fn a_trouter_connection_attempt_that_is_never_described_times_out() {
-    let (handshakes, tokens) =
-        end_after_trouter_event(ServiceEvent::StallTrouter("https://trouter.test/v4/f/other")).await;
+    let (handshakes, tokens) = end_after_trouter_event(
+        ServiceEvent::StallTrouter("https://trouter.test/v4/f/other"),
+        Duration::from_secs(2),
+    )
+    .await;
 
     assert_eq!(
         handshakes,
@@ -1298,10 +1305,13 @@ async fn a_trouter_connection_attempt_that_is_never_described_times_out() {
 // oracle: mutant trouter.reconnect ignored; named URL replaced by the configured one; previous ccid kept; attempt count kept
 #[tokio::test]
 async fn a_trouter_reconnect_event_moves_the_connection_to_the_named_url() {
-    let (handshakes, tokens) = end_after_trouter_event(ServiceEvent::ReconnectTrouter(
-        json!({"target": "host", "url": "https://trouter.test/h"}),
-        "https://trouter.test/v4/f/other",
-    ))
+    let (handshakes, tokens) = end_after_trouter_event(
+        ServiceEvent::ReconnectTrouter(
+            json!({"target": "host", "url": "https://trouter.test/h"}),
+            "https://trouter.test/v4/f/other",
+        ),
+        DEADLINE,
+    )
     .await;
 
     assert_eq!(
@@ -1315,7 +1325,7 @@ async fn a_trouter_reconnect_event_moves_the_connection_to_the_named_url() {
 // oracle: mutant conversationEnd callback not taken for an end
 #[tokio::test]
 async fn a_conversation_end_before_the_answer_fails_the_connection_with_the_mapped_reason() {
-    let (mut signaling, service) = LoopbackCallingService::start(None).await;
+    let (mut signaling, service) = LoopbackCallingService::start(None, DEADLINE).await;
     service
         .events
         .send(ServiceEvent::ConversationEnd(
@@ -1348,7 +1358,7 @@ async fn a_conversation_end_before_the_answer_fails_the_connection_with_the_mapp
 // oracle: mutant untyped error for an end that arrives while the session start waits for the answer
 #[tokio::test]
 async fn a_session_start_ended_while_waiting_for_the_answer_fails_with_the_mapped_reason() {
-    let (mut signaling, service) = LoopbackCallingService::start(None).await;
+    let (mut signaling, service) = LoopbackCallingService::start(None, DEADLINE).await;
     service
         .events
         .send(ServiceEvent::ConversationEnd(
@@ -1384,7 +1394,7 @@ async fn a_session_start_ended_while_waiting_for_the_answer_fails_with_the_mappe
 #[tokio::test]
 async fn a_conversation_end_after_the_channel_opened_fails_its_reads_with_the_mapped_reason() {
     let host = identity();
-    let (mut signaling, service) = LoopbackCallingService::start(Some(host.clone())).await;
+    let (mut signaling, service) = LoopbackCallingService::start(Some(host.clone()), DEADLINE).await;
     let (mut channel, _host_channel) = open_session(&mut signaling, &host, service.conversation).await;
 
     service
