@@ -331,6 +331,18 @@ mod tests {
         assert_eq!(press(&keys, 0x10).as_deref(), Some("A"));
     }
 
+    // oracle: reference Windows 11 ToUnicodeEx with German KLID 00000407 and AltGr
+    #[test]
+    fn german_altgr_uses_pc_symbol_positions() {
+        let mut layout = KeyboardLayout::resolve(0x0407).expect("built-in German keyboard layout");
+        let mut keys = PressedKeys::default();
+        keys.record(key(mac_keycode(0x38, true).unwrap(), true), false);
+        for (scan, symbol) in [(0x10, "@"), (0x08, "{"), (0x0C, "\\"), (0x56, "|")] {
+            let input = key(mac_keycode(scan, false).unwrap(), true);
+            assert_eq!(layout.translate(&keys, 42, input).as_deref(), Some(symbol));
+        }
+    }
+
     // oracle: mutant treating unsupported KLID variants as their base language's layout
     #[test]
     fn unsupported_variants_leave_keys_physical() {

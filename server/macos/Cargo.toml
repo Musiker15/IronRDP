@@ -28,6 +28,7 @@ ironrdp-cliprdr = { path = "../../crates/ironrdp-cliprdr", version = "0.9" }
 ironrdp-cliprdr-format = { path = "../../crates/ironrdp-cliprdr-format", version = "0.3" }
 ironrdp-cliprdr-native = { path = "../../crates/ironrdp-cliprdr-native", version = "0.9" }
 ironrdp-core = { path = "../../crates/ironrdp-core", version = "0.3" }
+ironrdp-displaycontrol = { path = "../../crates/ironrdp-displaycontrol", version = "0.11" }
 ironrdp-dvc = { path = "../../crates/ironrdp-dvc", version = "0.10" }
 ironrdp-egfx = { path = "../../crates/ironrdp-egfx", version = "0.5" }
 ironrdp-graphics = { path = "../../crates/ironrdp-graphics", version = "0.11" }
@@ -37,10 +38,10 @@ ironrdp-server = { path = "../../crates/ironrdp-server", version = "0.14", featu
 ironrdp-svc = { path = "../../crates/ironrdp-svc", version = "0.10" }
 libc = "0.2"
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "libc", "NSBitmapImageRep", "NSCursor", "NSEvent", "NSGraphicsContext", "NSImage", "NSImageRep", "NSPasteboard", "NSPasteboardItem", "NSRunningApplication", "NSScreen", "NSWorkspace", "objc2-core-graphics"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "libc", "NSAttributedString", "NSBitmapImageRep", "NSColor", "NSCursor", "NSEvent", "NSFont", "NSGraphicsContext", "NSImage", "NSImageRep", "NSPasteboard", "NSPasteboardItem", "NSRunningApplication", "NSScreen", "NSStringDrawing", "NSWorkspace", "objc2-core-foundation", "objc2-core-graphics"] }
 objc2-application-services = { version = "0.3", default-features = false, features = ["std", "libc", "HIServices", "AXUIElement", "AXValue", "AXError", "AXAttributeConstants", "AXActionConstants", "AXValueConstants"] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFArray", "CFBase", "CFCGTypes", "CFData", "CFDictionary", "CFNumber", "CFString"] }
-objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "libc", "CGBitmapContext", "CGColorSpace", "CGContext", "CGDataProvider", "CGDirectDisplay", "CGEvent", "CGEventTypes", "CGImage", "CGRemoteOperation", "CGSession", "CGWindow"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "libc", "CGBitmapContext", "CGColorSpace", "CGContext", "CGDataProvider", "CGDirectDisplay", "CGEvent", "CGEventTypes", "CGImage", "CGRemoteOperation", "CGSession", "CGWindow", "CGWindowLevel"] }
 objc2-core-media = { version = "0.3", default-features = false, features = ["std", "CMSampleBuffer", "CMSync", "CMTime", "objc2-core-video"] }
 objc2-core-video = { version = "0.3", default-features = false, features = ["std", "CVBase", "CVBuffer", "CVHostTime", "CVImageBuffer", "CVPixelBuffer", "CVReturn"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSDictionary", "NSEnumerator", "NSError", "NSString", "NSURL", "NSValue"] }

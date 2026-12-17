@@ -4,7 +4,6 @@
 //! applications that are still running.
 
 use core::cmp::Reverse;
-use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -12,6 +11,7 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 use ironrdp_core::Encode as _;
+use ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout;
 use ironrdp_dvc::{DvcMessageBatch, encode_dvc_messages};
 use ironrdp_egfx::pdu::PixelFormat;
 use ironrdp_egfx::server::GraphicsPipelineServer;
@@ -24,10 +24,11 @@ use ironrdp_pdu::window::{
     WindowPoint, WindowSize, WindowState, WindowStyle, WindowingOrder,
 };
 use ironrdp_rail::{
-    ClientStatusPdu, ExecutePdu, ExecuteResult, ExecuteResultPdu, GetApplicationIdResponsePdu, RailPdu, SystemCommand,
+    ClientStatusPdu, ClientSystemParameter, ExecutePdu, ExecuteResult, ExecuteResultPdu, GetApplicationIdResponsePdu,
+    LocalMoveSizePdu, MinMaxInfoPdu, MoveSizeType, RailPdu, SystemCommand,
 };
 use ironrdp_server::{
-    GfxServerHandle, KeyboardEvent, MouseButton, MouseEvent, RGBAPointer, ServerEvent, WindowingOrders,
+    DesktopSize, GfxServerHandle, KeyboardEvent, MouseButton, MouseEvent, RGBAPointer, ServerEvent, WindowingOrders,
     WindowingOrdersStatus,
 };
 use ironrdp_svc::ChannelFlags;
@@ -37,7 +38,9 @@ use tokio::time::Instant;
 use tracing::{debug, info, trace, warn};
 
 use crate::config::{Config, Publication};
+use crate::geometry::{Layout, Scale};
 use crate::keymap::{KeyboardLayout, PressedKeys, mac_keycode};
+use crate::native::menu::{MenuBar, Strip};
 use crate::native::{self, Bounds, Button, Capture, InputEvent, NativeWindow, Permissions, WindowAction};
 use crate::server::GfxHandler;
 use crate::test_pattern::{self, TestPattern};
@@ -46,14 +49,13 @@ use crate::test_pattern::{self, TestPattern};
 const LAST_WINDOW_GRACE: Duration = Duration::from_secs(20);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const INTERACTIVE_INTERVAL: Duration = Duration::from_millis(16);
-/// Captures run on every n-th regular poll, independent of drag updates.
-const CAPTURE_EVERY: u32 = 2;
 /// Most bytes of window pixels in one graphics pipeline update, so a frame fits one uncompressed ZGFX segment.
 const MAX_REGION_BYTES: usize = 60 * 1024;
 /// Limit each transport write even when the client suspends frame acknowledgements.
 pub(crate) const MAX_STRIPS_PER_BATCH: u32 = 32;
-/// Most windows tracked at once; further windows are ignored until others close.
-const MAX_WINDOWS: usize = 64;
+const MAX_STREAMS: usize = 16;
+/// Budget one BGRA image per stream; the capture queue and damage history each use additional copies.
+const MAX_FRAME_BYTES: u64 = 128 * 1024 * 1024;
 /// Bound pending launches by the number of Execute Results we can send together.
 const MAX_RAIL_WRITES: usize = 4;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -78,12 +80,18 @@ pub(crate) enum ControllerEvent {
     Graphics {
         generation: u64,
         handle: GfxServerHandle,
+        resize: watch::Sender<DesktopSize>,
         pointer: Option<watch::Sender<Option<RGBAPointer>>>,
         deadline: Instant,
     },
-    KeyboardLayout {
+    Client {
         generation: u64,
         klid: u32,
+        layout: anyhow::Result<Layout>,
+    },
+    Layout {
+        generation: u64,
+        request: DisplayControlMonitorLayout,
     },
     Keyboard(KeyboardEvent),
     Mouse(MouseEvent, Instant),
@@ -118,8 +126,17 @@ struct RemoteWindow {
     rail_id: u32,
     owner: Option<u32>,
     native: NativeWindow,
-    /// The client stops at the work area even while the Mac is still tracking a drag beyond it.
+    /// Last bounds sent to the client, which can have a larger work area than the Mac.
     displayed: Bounds,
+    /// Keep the client's position when macOS pulls the backing window back on screen.
+    client_origin: Option<(i32, i32)>,
+    monitor: usize,
+    scale: Scale,
+    strip: Option<Strip>,
+    stream: Option<Arc<native::WindowStream>>,
+    retry_after: Option<Instant>,
+    pending_frame: Option<Capture>,
+    streaming: bool,
     surface: Option<(u16, u32, u32)>,
     /// Keep the scaled image mapped while the replacement surface fills in bounded batches.
     preview: Option<u16>,
@@ -136,10 +153,211 @@ struct RemoteWindow {
 }
 
 impl RemoteWindow {
-    fn needs_capture(&self, input: &InputState) -> bool {
+    fn menu_hit(&self, (x, y): (i32, i32)) -> Option<(&Strip, Option<usize>)> {
+        let strip = self.strip.as_ref()?;
+        let x = x - self.displayed.x;
+        let y = y - self.displayed.y;
+        if !(strip.top..strip.top + strip.height).contains(&y.unsigned_abs()) || y < 0 {
+            return None;
+        }
+        let index = strip.labels.iter().position(|r| {
+            r.x <= x
+                && x < r.x.saturating_add_unsigned(r.width)
+                && r.y <= y
+                && y < r.y.saturating_add_unsigned(r.height)
+        });
+        Some((strip, index))
+    }
+
+    fn place_child(&self, child: &NativeWindow, layout: &Layout, work: Option<Bounds>) -> Bounds {
+        let mut origin = self.displayed;
+        let mut source = self.native.bounds;
+        if child.is_menu()
+            && let Some(strip) = &self.strip
+            && let Some((index, root)) = strip.menu.selected
+        {
+            let label = strip.labels[index];
+            // Move the entire native menu tree by the root's displacement, including submenus opening to the left.
+            source = root;
+            origin = self.scale.rect(root);
+            let x = self.displayed.x + label.x;
+            let y = self.displayed.y + label.y;
+            origin.x = x;
+            origin.y = y.saturating_add_unsigned(label.height);
+            origin = layout.reachable(origin, self.monitor, work);
+            // Clamping a tall menu upward can put a command under the pointer that opened it.
+            if origin.y < y.saturating_add_unsigned(label.height) {
+                let above = y.saturating_sub_unsigned(origin.height);
+                let right = x.saturating_add_unsigned(label.width);
+                let left = x.saturating_sub_unsigned(origin.width);
+                for (x, y) in [(origin.x, above), (right, origin.y), (left, origin.y)] {
+                    let candidate = Bounds { x, y, ..origin };
+                    if layout.reachable(candidate, self.monitor, work) == candidate {
+                        origin = candidate;
+                        break;
+                    }
+                }
+            }
+        } else if let Some(strip) = &self.strip
+            && self.native.bounds.y.saturating_add_unsigned(strip.menu.title_height) <= child.bounds.y
+        {
+            origin.y = origin.y.saturating_add_unsigned(strip.height);
+        }
+        let mut bounds = self.scale.rect(child.bounds);
+        bounds.x = origin
+            .x
+            .saturating_add(self.scale.pixels(child.bounds.x.saturating_sub(source.x)));
+        bounds.y = origin
+            .y
+            .saturating_add(self.scale.pixels(child.bounds.y.saturating_sub(source.y)));
+        layout.reachable(bounds, self.monitor, work)
+    }
+
+    fn strip_height(&self) -> u32 {
+        self.strip.as_ref().map_or(0, |strip| strip.height)
+    }
+
+    fn content_y(&self, y: i32) -> i32 {
+        let offset = y.saturating_sub(self.displayed.y);
+        let Some(strip) = &self.strip else { return offset };
+        let top = i32::try_from(strip.top).expect("bounded title height");
+        offset - (offset - top).clamp(0, i32::try_from(strip.height).expect("bounded strip height"))
+    }
+
+    fn native_point(&self, (x, y): (i32, i32)) -> (u16, u16) {
+        let axis = |v: i32, origin: i32, start: i32, length: u32, pixels: u32| {
+            let offset = u64::from(v.abs_diff(origin)) * u64::from(length);
+            let extent = u64::from(pixels.max(1));
+            let points = ((offset + extent / 2) / extent).min(u64::from(length.saturating_sub(1)));
+            clamp_point(start.saturating_add_unsigned(u32::try_from(points).expect("inside native window")))
+        };
+        let b = self.native.bounds;
+        (
+            axis(x, self.displayed.x, b.x, b.width, self.displayed.width),
+            axis(
+                self.content_y(y),
+                0,
+                b.y,
+                b.height,
+                self.displayed.height.saturating_sub(self.strip_height()),
+            ),
+        )
+    }
+
+    fn place_document(
+        &mut self,
+        layout: &Layout,
+        native: Bounds,
+        work: Option<Bounds>,
+        grab: Option<&mut PointerGrab>,
+        menu: Option<&MenuBar>,
+    ) -> Bounds {
+        let old = self.native.bounds;
+        let moved = (old.x, old.y) != (native.x, native.y);
+        let resized = (old.width, old.height) != (native.width, native.height);
+        let mut anchor = None;
+        let mut resize = None;
+        if let Some(grab) = grab {
+            if grab.kind.is_none() && (moved || resized) {
+                grab.kind = grab.detect(native);
+            }
+            if grab.kind == Some(MoveSizeType::Move) {
+                self.client_origin = Some(grab.origin);
+                anchor = Some((grab.anchor, grab.scale));
+            } else if grab.released {
+                resize = Some(&*grab);
+            } else if resized && !grab.local {
+                self.client_origin = Some((
+                    grab.start
+                        .x
+                        .saturating_add(grab.scale.pixels(native.x.saturating_sub(grab.native.x))),
+                    grab.start
+                        .y
+                        .saturating_add(grab.scale.pixels(native.y.saturating_sub(grab.native.y))),
+                ));
+            }
+        } else if moved
+            && self
+                .checked_placement
+                .is_some_and(|(checked, work)| checked == old && old == old.fit_inside(work))
+        {
+            // A new application move supersedes the client position, unlike a pending Mac edge correction.
+            self.client_origin = None;
+        }
+        let base = anchor.map_or(self.scale, |(_, scale)| scale);
+        let mut rect = base.rect(native);
+        if let Some((x, y)) = self.client_origin {
+            rect.x = x;
+            rect.y = y;
+        }
+        // Compare the original footprint throughout a drag, not the result of the previous DPI switch.
+        if self.announced.is_none() || self.client_origin.is_some() && (anchor.is_some() || self.displayed != rect) {
+            self.monitor = layout.select(rect, self.monitor);
+        }
+        self.scale = layout.scale(self.monitor);
+        if let Some(((x, y), scale)) = anchor
+            && scale != self.scale
+        {
+            rect.x += x - self.scale.pixels(scale.points(x));
+            rect.y += y - self.scale.pixels(scale.points(y));
+        }
+        rect.width = self.scale.length(native.width);
+        rect.height = self.scale.length(native.height);
+        let menu = menu.filter(|menu| {
+            menu.window == self.native.id && menu.pid == self.native.pid && menu.title_height < native.height
+        });
+        if !matches!((&self.strip, menu), (Some(strip), Some(menu)) if strip.matches(menu, rect.width, self.scale))
+            && (self.strip.is_some() || menu.is_some())
+        {
+            let previous = self.strip.take();
+            self.strip = menu
+                .map(|bar| Strip::new(bar, rect.width, self.scale))
+                .filter(|strip| rect.height.saturating_add(strip.height) <= u32::from(crate::geometry::MAX_DIMENSION));
+            if let (Some(old), Some(new)) = (&previous, &self.strip)
+                && old.height == new.height
+                && old.top == new.top
+                && self.displayed.width == rect.width
+                && self.streaming
+                && self.valid.iter().all(|v| *v)
+                && self.pending_frame.is_none()
+                && self.displayed.height == rect.height + new.height
+            {
+                self.pending_frame = Some(Capture {
+                    id: self.native.id,
+                    width: rect.width,
+                    height: self.displayed.height,
+                    bgra: self.sent.clone(),
+                });
+            } else {
+                self.retire_stream();
+            }
+        }
+        rect.height = rect.height.saturating_add(self.strip_height());
+        if let Some(grab) = resize {
+            grab.anchor_resize(&mut rect);
+        }
+        let placed = layout.reachable(rect, self.monitor, work);
+        if self.client_origin.is_some() || placed != rect {
+            self.client_origin = Some((placed.x, placed.y));
+        }
+        placed
+    }
+
+    fn retire_stream(&mut self) {
+        self.stream = None;
+        self.pending_frame = None;
+        self.retry_after = None;
+        self.streaming = false;
+        self.missing_image_deadline = None;
+    }
+
+    fn needs_capture(&self, input: &InputState, grab: Option<&PointerGrab>) -> bool {
         self.native.id != test_pattern::WINDOW_ID
             && !self.native.minimized
             && (self.preview.is_none() || input.pressed_buttons & Button::Left.bit() == 0)
+            && !grab.is_some_and(|g| {
+                g.window == self.rail_id && g.local && !g.released && g.kind != Some(MoveSizeType::Move)
+            })
     }
 
     fn preview_resize(&mut self, gfx: &GfxServerHandle, bounds: Bounds) {
@@ -157,13 +375,136 @@ impl RemoteWindow {
     }
 }
 
+struct PointerGrab {
+    window: u32,
+    start: Bounds,
+    native: Bounds,
+    scale: Scale,
+    anchor: (i32, i32),
+    origin: (i32, i32),
+    kind: Option<MoveSizeType>,
+    local: bool,
+    released: bool,
+    forwarded_motion: bool,
+    last_native: (u16, u16),
+    strip: Option<(i32, i32)>,
+}
+
+impl PointerGrab {
+    fn new(window: &RemoteWindow, (x, y): (i32, i32)) -> Self {
+        Self {
+            window: window.rail_id,
+            native: window.native.bounds,
+            start: window.displayed,
+            scale: window.scale,
+            anchor: (
+                x.saturating_sub(window.displayed.x),
+                y.saturating_sub(window.displayed.y),
+            ),
+            origin: (window.displayed.x, window.displayed.y),
+            kind: None,
+            local: false,
+            released: false,
+            forwarded_motion: false,
+            last_native: window.native_point((x, y)),
+            strip: window.strip.as_ref().map(|s| {
+                (
+                    i32::try_from(s.top).expect("bounded title"),
+                    i32::try_from(s.height).expect("bounded menu"),
+                )
+            }),
+        }
+    }
+
+    fn detect(&self, now: Bounds) -> Option<MoveSizeType> {
+        use MoveSizeType::*;
+        let horizontal = self.native.width != now.width;
+        let vertical = self.native.height != now.height;
+        let left = now.x != self.native.x;
+        let top = now.y != self.native.y;
+        let edge = self.scale.length(10);
+        let x = self.anchor.0.unsigned_abs();
+        let y = self.anchor.1.unsigned_abs();
+        if (horizontal && edge < if left { x } else { self.start.width.abs_diff(x) })
+            || (vertical && edge < if top { y } else { self.start.height.abs_diff(y) })
+        {
+            return None;
+        }
+        Some(match (horizontal, vertical, left, top) {
+            (true, true, true, true) => TopLeft,
+            (true, true, false, true) => TopRight,
+            (true, true, true, false) => BottomLeft,
+            (true, true, false, false) => BottomRight,
+            (true, false, true, _) => Left,
+            (true, false, false, _) => Right,
+            (false, true, _, true) => Top,
+            (false, true, _, false) => Bottom,
+            (false, false, _, _) => Move,
+        })
+    }
+
+    fn track(&mut self, point: (i32, i32)) -> (u16, u16) {
+        self.origin = (point.0 - self.anchor.0, point.1 - self.anchor.1);
+        if self.kind != Some(MoveSizeType::Move) && !self.local {
+            let mut y = point.1 - self.start.y;
+            if let Some((top, height)) = self.strip {
+                y -= (y - top).clamp(0, height);
+            }
+            self.last_native = (
+                clamp_point(self.native.x.saturating_add(self.scale.points(point.0 - self.start.x))),
+                clamp_point(self.native.y.saturating_add(self.scale.points(y))),
+            );
+        }
+        self.last_native
+    }
+
+    fn resize_at(&self, (x, y): (i32, i32)) -> Bounds {
+        use MoveSizeType::*;
+        let dx = x - self.start.x - self.anchor.0;
+        let dy = y - self.start.y - self.anchor.1;
+        let mut rect = self.start;
+        match self.kind {
+            Some(Left | TopLeft | BottomLeft) => {
+                rect.width = rect.width.saturating_add_signed(-dx).max(1);
+            }
+            Some(Right | TopRight | BottomRight) => rect.width = rect.width.saturating_add_signed(dx).max(1),
+            _ => {}
+        }
+        match self.kind {
+            Some(Top | TopLeft | TopRight) => {
+                rect.height = rect.height.saturating_add_signed(-dy).max(1);
+            }
+            Some(Bottom | BottomLeft | BottomRight) => rect.height = rect.height.saturating_add_signed(dy).max(1),
+            _ => {}
+        }
+        self.anchor_resize(&mut rect);
+        rect
+    }
+
+    fn anchor_resize(&self, rect: &mut Bounds) {
+        use MoveSizeType::*;
+        if matches!(self.kind, Some(Left | TopLeft | BottomLeft)) {
+            rect.x = self
+                .start
+                .x
+                .saturating_add_unsigned(self.start.width)
+                .saturating_sub_unsigned(rect.width);
+        }
+        if matches!(self.kind, Some(Top | TopLeft | TopRight)) {
+            rect.y = self
+                .start
+                .y
+                .saturating_add_unsigned(self.start.height)
+                .saturating_sub_unsigned(rect.height);
+        }
+    }
+}
+
 struct GraphicsWrite {
     epoch: u64,
     deadline: Instant,
     written: oneshot::Receiver<()>,
 }
-
-type PendingCapture = Pin<Box<dyn Future<Output = anyhow::Result<Vec<Capture>>>>>;
 
 struct Click {
     window: u32,
@@ -361,8 +702,10 @@ pub(crate) struct Controller {
     pub(crate) gfx_handler: GfxHandler,
     graphics_permit: Arc<Semaphore>,
     pending_graphics: Option<GraphicsWrite>,
-    pending_capture: Option<PendingCapture>,
-    window_stream: Option<Arc<native::WindowStream>>,
+    resize: Option<watch::Sender<DesktopSize>>,
+    layout: Layout,
+    layout_dirty: bool,
+    graphics_epoch: u64,
     frame_ack_deadline: Option<Instant>,
     next_capture: Option<u32>,
     startup_deadline: Option<Instant>,
@@ -373,6 +716,8 @@ pub(crate) struct Controller {
     next_rail_id: u32,
     /// Indexed by CoreGraphics number, not by the ID sent to the client.
     windows: BTreeMap<u32, RemoteWindow>,
+    menu: Option<MenuBar>,
+    pending_insets: HashMap<(i32, u32), Instant>,
     z_order: Vec<u32>,
     /// Active window last reported to the client.
     active_window: u32,
@@ -380,14 +725,16 @@ pub(crate) struct Controller {
     had_window: bool,
     grace_deadline: Option<Instant>,
     input: InputState,
+    client_pointer: (u16, u16),
+    grab: Option<PointerGrab>,
     keyboard_layout: Option<KeyboardLayout>,
     feedback_until: Instant,
-    poll_count: u32,
-    desktop_size: (u16, u16),
+    client_area: Option<Bounds>,
 }
 
 impl Controller {
     pub(crate) fn new(config: Arc<Config>, tx: mpsc::Sender<ControllerEvent>, console_active: fn() -> bool) -> Self {
+        let (width, height) = native::main_display_size();
         Self {
             config,
             console_active,
@@ -402,8 +749,10 @@ impl Controller {
             gfx_handler: GfxHandler::default(),
             graphics_permit: Arc::new(Semaphore::new(1)),
             pending_graphics: None,
-            pending_capture: None,
-            window_stream: None,
+            resize: None,
+            layout: Layout::single(width, height, Scale::ONE),
+            layout_dirty: false,
+            graphics_epoch: 0,
             frame_ack_deadline: None,
             next_capture: None,
             startup_deadline: None,
@@ -412,16 +761,19 @@ impl Controller {
             test_pattern: None,
             next_rail_id: 1,
             windows: BTreeMap::new(),
+            menu: None,
+            pending_insets: HashMap::new(),
             z_order: Vec::new(),
             active_window: MonitoredDesktop::NO_ACTIVE_WINDOW,
             desktop_hooked: false,
             had_window: false,
             grace_deadline: None,
             input: InputState::default(),
+            client_pointer: (0, 0),
+            grab: None,
             keyboard_layout: None,
             feedback_until: Instant::now(),
-            poll_count: 0,
-            desktop_size: native::main_display_size(),
+            client_area: None,
         }
     }
 
@@ -433,20 +785,18 @@ impl Controller {
         enum Work {
             Event(ControllerEvent),
             Poll { motion: bool },
-            Captured(anyhow::Result<Vec<Capture>>),
-            CheckStream,
+            End,
         }
 
         let mut next_regular = Instant::now();
         let mut next_motion = next_regular;
-        let mut next_stream_check = next_regular;
         loop {
             let interactive = Instant::now() < self.feedback_until
                 || self.input.pressed_buttons & Button::Left.bit() != 0
-                || self
-                    .windows
-                    .values()
-                    .any(|w| w.preview.is_some() && !w.native.minimized);
+                || self.windows.values().any(|w| {
+                    (w.preview.is_some() || w.pending_frame.is_some() || w.missing_image_deadline.is_some())
+                        && !w.native.minimized
+                });
             // Independent timers can send two sizes within one display refresh and make mstsc jump back.
             // Drain queued input before an extra poll, but keep regular polls running under sustained input.
             let next = if interactive && rx.is_empty() {
@@ -454,21 +804,13 @@ impl Controller {
             } else {
                 next_regular.max(next_motion)
             };
-            // Keep dispatching input during ScreenCaptureKit discovery, without overlapping snapshots.
-            let capturing = self.pending_capture.is_some();
             let work = tokio::select! {
-                Ok(()) = ended.changed() => Work::CheckStream,
-                _ = tokio::time::sleep_until(next_stream_check), if capturing && self.window_stream.is_some() => {
-                    Work::CheckStream
-                }
+                Ok(()) = ended.changed() => Work::End,
                 event = rx.recv() => match event {
                     Some(event) => Work::Event(event),
                     None => return,
                 },
-                result = async { self.pending_capture.as_mut().expect("capture in progress").await }, if capturing => {
-                    Work::Captured(result)
-                }
-                _ = tokio::time::sleep_until(next), if !capturing => {
+                _ = tokio::time::sleep_until(next) => {
                     let now = Instant::now();
                     let motion = now < next_regular;
                     if !motion {
@@ -498,19 +840,9 @@ impl Controller {
                 continue;
             }
             match work {
-                Work::CheckStream => {
-                    next_stream_check = Instant::now() + POLL_INTERVAL;
-                    if self.window_stream.is_some() && self.check_console() {
-                        self.update_stream(|pid| native::is_active(pid) && Permissions::query().screen_capture);
-                    }
-                }
+                Work::End => {}
                 Work::Event(event) => self.handle(event).await,
                 Work::Poll { motion } => self.poll(motion).await,
-                Work::Captured(result) => {
-                    if self.pending_capture.take().is_some() {
-                        self.finish_capture(Instant::now(), result);
-                    }
-                }
             }
             // A desktop snapshot can release several queued launches at once.
             // Finish their replies before consuming another request, without retrying ambiguous launches.
@@ -536,50 +868,81 @@ impl Controller {
             ControllerEvent::Graphics {
                 generation,
                 handle,
+                resize,
                 pointer,
                 deadline,
             } => {
                 self.adopt(generation);
                 if generation == self.generation {
-                    let (width, height) = self.desktop_size;
-                    handle
-                        .lock()
-                        .expect("graphics pipeline lock poisoned")
-                        .set_output_dimensions(width, height);
                     self.gfx = Some(handle);
                     self.pointer = pointer;
                     self.pending_graphics = None;
-                    self.pending_capture = None;
-                    self.window_stream = None;
+                    self.resize = Some(resize);
+                    self.layout_dirty = true;
                     self.frame_ack_deadline = None;
                     self.next_capture = None;
                     self.startup_deadline = Some(deadline);
                     for window in self.windows.values_mut() {
+                        window.retire_stream();
                         window.surface = None;
                         window.preview = None;
                         window.valid.clear();
                     }
                 }
             }
-            ControllerEvent::KeyboardLayout { generation, klid } => {
+            ControllerEvent::Client {
+                generation,
+                klid,
+                layout,
+            } => {
                 self.adopt(generation);
                 if generation == self.generation {
-                    self.keyboard_layout = KeyboardLayout::resolve(klid);
-                    debug!(
-                        klid,
-                        translated = self.keyboard_layout.is_some(),
-                        "Received client keyboard layout"
-                    );
+                    if self.config.client_keyboard_layout {
+                        self.keyboard_layout = KeyboardLayout::resolve(klid);
+                    }
+                    self.set_layout(layout);
+                }
+            }
+            ControllerEvent::Layout { generation, request } => {
+                if generation == self.generation {
+                    self.set_layout(self.layout.changed(&request));
                 }
             }
             ControllerEvent::Keyboard(event)
-                if self.desktop_hooked || matches!(event, KeyboardEvent::Synchronize(_)) =>
+                if self.desktop_hooked && !self.layout_dirty || matches!(event, KeyboardEvent::Synchronize(_)) =>
             {
                 self.on_keyboard(event);
                 self.feedback_until = Instant::now() + POLL_INTERVAL;
             }
-            ControllerEvent::Mouse(event, received) if self.desktop_hooked => {
-                self.on_mouse(event, received);
+            ControllerEvent::Mouse(event, received) if self.desktop_hooked && !self.layout_dirty => {
+                if let Some(grab) = self.grab.as_mut().filter(|g| g.local && !g.released) {
+                    if let MouseEvent::Move { x, y } = event {
+                        // Some mstsc configurations keep forwarding motion instead of moving the local frame.
+                        self.client_pointer = (x, y);
+                        grab.forwarded_motion = true;
+                        grab.track(self.layout.point(self.client_pointer));
+                    } else if let MouseEvent::Button {
+                        button: MouseButton::Left,
+                        pressed: false,
+                        x,
+                        y,
+                    } = event
+                    {
+                        self.client_pointer = (x, y);
+                        let point = self.layout.point(self.client_pointer);
+                        grab.released = true;
+                        if grab.kind == Some(MoveSizeType::Move) {
+                            grab.track(point);
+                        } else {
+                            let rect = grab.resize_at(point);
+                            debug!(?rect, "Applying local resize");
+                            let window = grab.window;
+                            self.apply_window_action(window, WindowAction::Move(rect)).await;
+                        }
+                    }
+                } else {
+                    self.on_mouse(event, received);
+                }
                 self.feedback_until = Instant::now() + POLL_INTERVAL;
             }
             ControllerEvent::Keyboard(_) | ControllerEvent::Mouse(..) => {}
@@ -590,6 +953,62 @@ impl Controller {
                 result,
             } => self.on_launched(generation, request, bundle_id, result),
         }
+    }
+
+    fn set_layout(&mut self, layout: anyhow::Result<Layout>) {
+        let layout = match layout {
+            Ok(layout) => layout,
+            Err(error) => {
+                warn!(%error, "Unsupported RemoteApp display layout; disconnecting the client");
+                self.disconnect(ProtocolIndependentCode::ServerDeniedConnection);
+                return;
+            }
+        };
+        if self.layout == layout {
+            return;
+        }
+        if self.desktop_hooked {
+            self.end_local_move();
+            self.input = InputState::default();
+            self.client_area = None;
+        }
+        self.grab = None;
+        for window in self.windows.values_mut() {
+            window.retire_stream();
+            window.monitor = layout.select(window.displayed, layout.primary);
+            window.scale = layout.scale(window.monitor);
+            if window.announced.is_some() {
+                window.client_origin = Some((window.displayed.x, window.displayed.y));
+            }
+        }
+        self.layout = layout;
+        self.layout_dirty = true;
+    }
+
+    fn reset_graphics(&mut self) -> anyhow::Result<()> {
+        let Some(handle) = &self.gfx else { return Ok(()) };
+        let mut gfx = handle.lock().expect("graphics pipeline lock poisoned");
+        let size = self.layout.size();
+        anyhow::ensure!(gfx.is_ready(), "graphics channel not ready for layout change");
+        gfx.resize_with_monitors(size.width, size.height, self.layout.monitors.clone());
+        self.graphics_epoch = self.gfx_handler.epoch();
+        drop(gfx);
+        for window in self.windows.values_mut() {
+            window.surface = None;
+            window.preview = None;
+            window.valid.clear();
+            window.retire_stream();
+        }
+        self.send_graphics(Vec::new())?;
+        if let Some(tx) = &self.resize {
+            tx.send_if_modified(|old| {
+                let changed = *old != size;
+                *old = size;
+                changed
+            });
+        }
+        self.layout_dirty = false;
+        Ok(())
     }
 
     /// Switches to a newer connection, discarding state that belonged to the previous one.
@@ -620,16 +1039,19 @@ impl Controller {
 
     fn reset_connection(&mut self) {
         self.input = InputState::default();
+        self.client_pointer = (0, 0);
+        self.grab = None;
         self.keyboard_layout = None;
         self.feedback_until = Instant::now();
         self.client_status = None;
+        self.client_area = None;
         self.pending_executes.clear();
         self.pending_rail.clear();
         self.gfx = None;
         self.pointer = None;
         self.pending_graphics = None;
-        self.pending_capture = None;
-        self.window_stream = None;
+        self.resize = None;
+        self.layout_dirty = false;
         self.frame_ack_deadline = None;
         self.next_capture = None;
         self.startup_deadline = None;
@@ -638,14 +1060,17 @@ impl Controller {
         self.grace_deadline = None;
         for window in self.windows.values_mut() {
             window.announced = None;
+            window.client_origin = None;
             window.checked_placement = None;
-            window.missing_image_deadline = None;
+            window.retire_stream();
             window.surface = None;
             window.preview = None;
             window.sent = Vec::new();
             window.valid.clear();
         }
         self.z_order.clear();
+        self.menu = None;
+        self.pending_insets.clear();
         self.active_window = MonitoredDesktop::NO_ACTIVE_WINDOW;
     }
 
@@ -655,7 +1080,21 @@ impl Controller {
                 debug!(flags = status.flags, "RAIL client status");
                 self.client_status = Some(status);
             }
-            RailPdu::ClientSystemParameters(_) => {}
+            RailPdu::ClientSystemParameters(params) => {
+                if let ClientSystemParameter::WorkArea(rect) = params.parameter {
+                    if !(rect.left < rect.right && rect.top < rect.bottom) {
+                        warn!(?rect, "Ignoring empty or inverted client work area");
+                        return;
+                    }
+                    debug!(?rect, "Received client work area");
+                    self.client_area = Some(Bounds {
+                        x: i32::from(rect.left),
+                        y: i32::from(rect.top),
+                        width: u32::from(rect.right - rect.left),
+                        height: u32::from(rect.bottom - rect.top),
+                    });
+                }
+            }
             // Execute can arrive immediately after the handshake, before graphics negotiation finishes.
             RailPdu::Execute(request) if !self.desktop_hooked => {
                 if self.pending_executes.len() < MAX_RAIL_WRITES {
@@ -718,9 +1157,22 @@ impl Controller {
                 let bounds = Bounds {
                     x: i32::from(rect.left),
                     y: i32::from(rect.top),
-                    width: width.min(u32::from(self.desktop_size.0)),
-                    height: height.min(u32::from(self.desktop_size.1)),
+                    width: width.min(self.layout.desktop.width),
+                    height: height.min(self.layout.desktop.height),
                 };
+                debug!(
+                    ?bounds,
+                    window_id = window_move.window_id,
+                    "Received client window rectangle"
+                );
+                if let Some(grab) = self
+                    .grab
+                    .as_mut()
+                    .filter(|g| g.local && !g.released && g.window == window_move.window_id)
+                {
+                    grab.released = true;
+                    grab.origin = (bounds.x, bounds.y);
+                }
                 self.apply_window_action(window_move.window_id, WindowAction::Move(bounds))
                     .await;
             }
@@ -734,6 +1186,75 @@ impl Controller {
             .find(|window| window.announced.is_some() && window.rail_id == window_id)
     }
 
+    fn start_local_move(&mut self) {
+        if self
+            .client_status
+            .is_none_or(|s| s.flags & ClientStatusPdu::ALLOW_LOCAL_MOVE_SIZE == 0)
+        {
+            return;
+        }
+        let Some(grab) = &mut self.grab else { return };
+        let Some(kind) = grab.kind else { return };
+        if grab.local || self.input.pressed_buttons & Button::Left.bit() == 0 {
+            return;
+        }
+        let (x, y) = if kind == MoveSizeType::Move {
+            grab.anchor
+        } else {
+            (grab.start.x + grab.anchor.0, grab.start.y + grab.anchor.1)
+        };
+        let (Ok(x), Ok(y)) = (i16::try_from(x), i16::try_from(y)) else {
+            return;
+        };
+        let area = self.layout.desktop;
+        let (Ok(w), Ok(h)) = (i16::try_from(area.width), i16::try_from(area.height)) else {
+            return;
+        };
+        let window_id = grab.window;
+        // End AppKit's tracking loop before Windows takes over, or it can overwrite the final AXSize.
+        self.input.post(InputEvent::Button {
+            x: f64::from(grab.last_native.0),
+            y: f64::from(grab.last_native.1),
+            button: Button::Left,
+            pressed: false,
+        });
+        if self.input.pressed_buttons & Button::Left.bit() != 0 {
+            self.disconnect(ProtocolIndependentCode::RpcInitiatedDisconnect);
+            return;
+        }
+        grab.local = true;
+        debug!(window_id, ?kind, x, y, "Starting local move or resize");
+        self.send_rail(RailPdu::MinMaxInfo(MinMaxInfoPdu {
+            window_id,
+            values: [w, h, 0, 0, 1, 1, w, h],
+        }));
+        if self.grab.is_some() {
+            self.send_rail(RailPdu::LocalMoveSize(LocalMoveSizePdu {
+                window_id,
+                is_start: true,
+                move_size_type: kind,
+                x,
+                y,
+            }));
+        }
+    }
+
+    fn end_local_move(&mut self) {
+        let Some(grab) = self.grab.as_ref().filter(|g| g.local) else {
+            return;
+        };
+        let Some(kind) = grab.kind else { return };
+        let rect = self.rail_window(grab.window).map_or(grab.start, |w| w.displayed);
+        debug!(window_id = grab.window, ?kind, ?rect, "Ending local move or resize");
+        self.send_rail(RailPdu::LocalMoveSize(LocalMoveSizePdu {
+            window_id: grab.window,
+            is_start: false,
+            move_size_type: kind,
+            x: i16::try_from(rect.x).expect("bounded desktop"),
+            y: i16::try_from(rect.y).expect("bounded desktop"),
+        }));
+    }
+
     async fn apply_window_action(&mut self, window_id: u32, action: WindowAction) {
         let Some(entry) = self.rail_window(window_id) else {
             warn!(window_id, ?action, "RAIL request names an unknown window");
@@ -741,6 +1262,33 @@ impl Controller {
         };
         let window = &entry.native;
         let native_id = window.id;
+        let requested = action;
+        let action = if let WindowAction::Move(bounds) = action
+            && native_id != test_pattern::WINDOW_ID
+            && !window.is_popup()
+        {
+            let mut size = window.bounds;
+            let height = bounds.height.saturating_sub(entry.strip_height());
+            if (bounds.width, height) == (entry.scale.length(size.width), entry.scale.length(size.height)) {
+                if let Some(entry) = self.windows.get_mut(&native_id) {
+                    entry.client_origin = Some((bounds.x, bounds.y));
+                }
+                return;
+            }
+            size.width = u32::try_from(
+                entry
+                    .scale
+                    .points(i32::try_from(bounds.width).expect("bounded desktop")),
+            )
+            .expect("positive size")
+            .max(1);
+            size.height = u32::try_from(entry.scale.points(i32::try_from(height).expect("bounded desktop")))
+                .expect("positive size")
+                .max(1);
+            WindowAction::Move(size)
+        } else {
+            action
+        };
         let action = match (action, entry.restore_bounds) {
             (WindowAction::Restore, Some(bounds)) if !window.minimized => WindowAction::Move(bounds),
             (WindowAction::Maximize, Some(_)) if !window.minimized => return,
@@ -765,8 +1313,8 @@ impl Controller {
                     pattern.set_bounds(Bounds {
                         x: 0,
                         y: 0,
-                        width: u32::from(self.desktop_size.0),
-                        height: u32::from(self.desktop_size.1),
+                        width: self.layout.desktop.width,
+                        height: self.layout.desktop.height,
                     });
                 }
             }
@@ -792,7 +1340,16 @@ impl Controller {
                 WindowAction::Maximize => {
                     entry.restore_bounds.get_or_insert(original);
                 }
-                WindowAction::Move(_) => entry.restore_bounds = None,
+                WindowAction::Move(_) => {
+                    entry.restore_bounds = None;
+                    entry.checked_placement = None;
+                    if let WindowAction::Move(bounds) = requested
+                        && !entry.native.is_popup()
+                        && native_id != test_pattern::WINDOW_ID
+                    {
+                        entry.client_origin = Some((bounds.x, bounds.y));
+                    }
+                }
                 _ => {}
             }
         }
@@ -951,18 +1508,77 @@ impl Controller {
             .post_target(input, self.config.windows_shortcuts.then_some(app.bundle_id.as_str()));
     }
 
-    fn on_mouse(&mut self, event: MouseEvent, received: Instant) {
+    fn on_mouse(&mut self, mut event: MouseEvent, received: Instant) {
+        if let MouseEvent::Move { x, y } | MouseEvent::Button { x, y, .. } = event {
+            self.client_pointer = (x, y);
+        }
+        let (cx, cy) = self.client_pointer;
+        let point = self.layout.point(self.client_pointer);
+        let target = self.window_at(point.0, point.1);
+        if self.input.pressed_buttons == 0 {
+            let click = matches!(
+                event,
+                MouseEvent::Button {
+                    button: MouseButton::Left,
+                    pressed: true,
+                    ..
+                }
+            );
+            if let Some((strip, index)) = target.and_then(|w| w.menu_hit(point)) {
+                let selected = strip.menu.selected.map(|(i, _)| i);
+                if target.is_some_and(|w| w.streaming)
+                    && let Some(i) = index
+                    && strip.menu.items[i].enabled
+                    && (click || matches!(event, MouseEvent::Move { .. }) && selected.is_some() && selected != index)
+                    && let Err(error) = strip.menu.press(i, selected == index)
+                {
+                    debug!(%error, "Cannot activate application menu");
+                }
+                self.input.click = None;
+                return;
+            }
+            if click
+                && target.is_none_or(|w| !w.native.is_menu())
+                && let Some(menu) = &self.menu
+                && let Some((index, _)) = menu.selected
+            {
+                if let Err(error) = menu.press(index, true) {
+                    debug!(%error, "Cannot dismiss application menu");
+                }
+                self.input.click = None;
+                return;
+            }
+        }
+        let mapped = target.map(|window| window.native_point(point));
+        let grab = match event {
+            MouseEvent::Button {
+                button: MouseButton::Left,
+                pressed: true,
+                ..
+            } => target.map(|window| PointerGrab::new(window, point)),
+            _ => None,
+        };
+        let target = target.map(|w| (w.native.id, w.native.pid, w.rail_id));
+        // Keep the press transform through mouse-up, even outside the window or over a different one.
+        let (x, y) = if self.input.pressed_buttons & Button::Left.bit() != 0
+            && let Some(active) = &mut self.grab
+        {
+            active.track(point)
+        } else {
+            mapped.unwrap_or(self.input.pointer)
+        };
+        if let MouseEvent::Move { x: px, y: py } | MouseEvent::Button { x: px, y: py, .. } = &mut event {
+            *px = x;
+            *py = y;
+        }
+        self.input.pointer = (x, y);
         let Some(input) = self.input.mouse(event) else {
             return;
         };
-        let (x, y) = self.input.pointer;
         let previous = match input {
-            InputEvent::Move { .. } if self.input.click.as_ref().is_some_and(|click| click.near((x, y))) => None,
+            InputEvent::Move { .. } if self.input.click.as_ref().is_some_and(|click| click.near((cx, cy))) => None,
             _ => self.input.click.take(),
         };
-        let target = self
-            .window_at(i32::from(x), i32::from(y))
-            .map(|w| (w.native.id, w.native.pid, w.rail_id));
         if let Some((test_pattern::WINDOW_ID, _, _)) = target
             && !(self.input.pressed_buttons != 0 && matches!(input, InputEvent::Move { .. }))
         {
@@ -973,20 +1589,21 @@ impl Controller {
             }
             return;
         }
-        if matches!(input, InputEvent::Button { .. } | InputEvent::Scroll { .. }) {
-            let Some((_, pid, window)) = target else {
+        if self.input.pressed_buttons == 0 {
+            let Some((id, pid, window)) = target else {
                 debug!(x, y, "Ignoring pointer input outside published windows");
                 return;
             };
-            if let Err(error) = native::check_pointer_target(pid, x, y) {
-                warn!(pid, x, y, %error, "Ignoring pointer input with an unconfirmed target");
+            let Some(entry) = self.windows.get(&id) else { return };
+            if !entry.streaming {
+                debug!(id, "Ignoring input until the first complete frame");
                 return;
             }
-            if matches!(input, InputEvent::Button { .. })
-                && !native::is_active(pid)
-                && let Err(error) = native::activate(pid).and_then(|()| native::check_pointer_target(pid, x, y))
-            {
-                warn!(pid, %error, "Could not confirm the clicked application after activation");
+            let raise = matches!(input, InputEvent::Button { .. } | InputEvent::Scroll { .. });
+            if let Err(error) = native::confirm_target(&entry.native, x, y, raise) {
+                if raise {
+                    warn!(id, pid, x, y, %error, "Ignoring pointer input with an unconfirmed target");
+                }
                 return;
             }
             if let InputEvent::Button { button, .. } = input {
@@ -995,7 +1612,7 @@ impl Controller {
                     .filter(|last| {
                         last.window == window
                             && last.button == button
-                            && last.near((x, y))
+                            && last.near((cx, cy))
                             && received.duration_since(last.received).as_secs_f64()
                                 <= objc2_app_kit::NSEvent::doubleClickInterval()
                     })
@@ -1003,7 +1620,7 @@ impl Controller {
                 self.input.click = Some(Click {
                     window,
                     button,
-                    position: (x, y),
+                    position: (cx, cy),
                     received,
                     count,
                 });
@@ -1017,15 +1634,21 @@ impl Controller {
             .and_then(|(_, pid, _)| self.apps.get(&pid))
             .map(|app| app.bundle_id.as_str());
         self.input.post_target(input, shortcut_target);
+        if grab.is_some() && self.input.pressed_buttons & Button::Left.bit() != 0 {
+            self.grab = grab;
+        }
     }
 
-    fn update_pointer(&self, sample: impl FnOnce(i32, u16, u16) -> Option<RGBAPointer>) {
+    fn update_pointer(&self, sample: impl FnOnce(&NativeWindow, u16, u16, u32) -> Option<RGBAPointer>) {
         let Some(pointer) = &self.pointer else { return };
-        let (x, y) = self.input.pointer;
+        let (x, y) = self.layout.point(self.client_pointer);
         let shape = self
-            .window_at(i32::from(x), i32::from(y))
-            .filter(|window| window.native.id != test_pattern::WINDOW_ID)
-            .and_then(|window| sample(window.native.pid, x, y));
+            .window_at(x, y)
+            .filter(|window| window.native.id != test_pattern::WINDOW_ID && window.menu_hit((x, y)).is_none())
+            .and_then(|window| {
+                let (x, y) = window.native_point((x, y));
+                sample(&window.native, x, y, window.scale.percent())
+            });
         pointer.send_if_modified(|previous| {
             let unchanged = match (&*previous, &shape) {
                 (None, None) => true,
@@ -1053,7 +1676,7 @@ impl Controller {
             .filter_map(|id| self.rail_window(*id))
             .filter(|window| !window.native.minimized)
             .find(|window| {
-                let b = window.native.bounds;
+                let b = window.displayed;
                 x >= b.x
                     && y >= b.y
                     && i64::from(x) < i64::from(b.x) + i64::from(b.width)
@@ -1095,9 +1718,6 @@ impl Controller {
     }
 
     async fn poll(&mut self, motion_tick: bool) {
-        if self.pending_capture.is_some() {
-            return;
-        }
         self.refresh_applications(native::is_running).await;
         if self.gfx.is_some() && !self.check_console() {
             return;
@@ -1118,8 +1738,12 @@ impl Controller {
         }
         self.startup_deadline = None;
         if self.events.is_none() || !self.graphics_writable(Instant::now()) {
-            if self.window_stream.is_some() {
-                self.update_stream(|pid| native::is_active(pid) && Permissions::query().screen_capture);
+            return;
+        }
+        if self.layout_dirty || self.resize.is_some() && self.graphics_epoch != self.gfx_handler.epoch() {
+            if let Err(error) = self.reset_graphics() {
+                warn!(%error, "Failed to apply RemoteApp layout");
+                self.disconnect(ProtocolIndependentCode::ServerDeniedConnection);
             }
             return;
         }
@@ -1149,8 +1773,33 @@ impl Controller {
                     trace!(pid, %error, "Accessibility window reconciliation unavailable");
                 }
             }
+            // WindowServer lists new sharing controls before AX exposes their button.
+            // AX also drops them before the closing animation finishes.
+            let now = Instant::now();
+            self.pending_insets
+                .retain(|&(pid, id), _| current.iter().any(|w| w.pid == pid && w.id == id));
+            let pending: Vec<_> = current
+                .iter()
+                .filter(|w| !self.windows.contains_key(&w.id) && !w.is_popup() && w.is_title_bar_inset(&current))
+                .filter(|w| {
+                    now < *self
+                        .pending_insets
+                        .entry((w.pid, w.id))
+                        .or_insert(now + 3 * POLL_INTERVAL)
+                })
+                .map(|w| w.id)
+                .collect();
+            current.retain(|w| !pending.contains(&w.id));
         }
-        current.truncate(MAX_WINDOWS);
+        if let Some(window) = current.iter().filter(|w| !w.minimized).nth(MAX_STREAMS) {
+            warn!(
+                id = window.id,
+                limit = MAX_STREAMS,
+                "Too many visible windows; disconnecting the client"
+            );
+            self.disconnect(ProtocolIndependentCode::ServerDeniedConnection);
+            return;
+        }
         // AXFocusedWindow stops reporting a sheet's parent when another document takes focus.
         for previous in self.windows.values() {
             let native = &previous.native;
@@ -1172,11 +1821,33 @@ impl Controller {
             }
         }
 
+        if self.grab.is_none() && (!motion_tick || current.iter().any(|w| w.layer != 0)) {
+            self.menu = current
+                .iter()
+                .find(|w| !w.minimized && !w.is_popup())
+                .filter(|w| can_position && w.id != test_pattern::WINDOW_ID && native::is_active(w.pid))
+                .and_then(|w| match MenuBar::read(w.pid, &current) {
+                    Ok(menu) => Some(menu),
+                    Err(error) => {
+                        trace!(%error, "Application menu unavailable");
+                        None
+                    }
+                });
+        }
         let deadline = Instant::now() + WRITE_TIMEOUT;
         let orders = self.window_orders(&current);
-        self.update_stream(|pid| {
-            permissions.is_some_and(|permissions| permissions.screen_capture) && native::is_active(pid)
-        });
+        self.start_local_move();
+        if self.events.is_none() {
+            return;
+        }
+        if let Err(error) = self.update_streams(
+            permissions.is_some_and(|permissions| permissions.screen_capture),
+            native::WindowStream::start_capture,
+        ) {
+            warn!(%error, "Cannot stream RemoteApp windows; disconnecting the client");
+            self.disconnect(ProtocolIndependentCode::ServerDeniedConnection);
+            return;
+        }
         // Surface deletions must precede the corresponding RAIL deletions.
         let deleting = orders.iter().any(|order| {
             matches!(
@@ -1231,18 +1902,7 @@ impl Controller {
             }
         }
         self.update_grace(Instant::now(), !current.is_empty() || self.test_pattern.is_some());
-        // A selection needs fresh pixels during the drag, but capturing a moving window delays its next position.
-        let feedback = Instant::now() < self.feedback_until;
-        let moving = self.input.pressed_buttons & Button::Left.bit() != 0
-            && self.windows.values().any(|window| {
-                window
-                    .checked_placement
-                    .is_some_and(|(bounds, _)| bounds != window.native.bounds)
-            });
-        if moving && (motion_tick || updated) {
-            return;
-        }
-        if can_position && self.input.pressed_buttons == 0 {
+        if can_position && self.input.pressed_buttons == 0 && self.grab.is_none() {
             match native::work_area() {
                 Ok(area) => self.fit_windows(area),
                 Err(error) => trace!(%error, "Main display work area unavailable"),
@@ -1250,10 +1910,7 @@ impl Controller {
         }
         self.update_pointer(native::pointer_shape);
 
-        self.poll_count = self.poll_count.wrapping_add(1);
-        if self.frame_ack_deadline.is_none()
-            && (motion_tick || (feedback && !moving) || self.poll_count.is_multiple_of(CAPTURE_EVERY))
-        {
+        if self.frame_ack_deadline.is_none() && self.pending_graphics.is_none() {
             self.update_pixels();
         }
     }
@@ -1307,6 +1964,9 @@ impl Controller {
             .collect();
         for id in removed {
             if let Some(window) = self.windows.remove(&id) {
+                if let Some(parent) = window.native.owner.and_then(|owner| self.windows.get_mut(&owner)) {
+                    parent.checked_placement = None;
+                }
                 if window.announced.is_none() {
                     continue;
                 }
@@ -1328,6 +1988,16 @@ impl Controller {
         }
 
         for native in current {
+            // AppKit can shift a document to fit a sheet and shift it back when the sheet closes.
+            // Neither adjustment is an application request to move the client window.
+            if let Some(parent) = native.owner.and_then(|owner| self.windows.get_mut(&owner))
+                && parent.announced.is_some()
+            {
+                parent.checked_placement = None;
+                parent
+                    .client_origin
+                    .get_or_insert((parent.displayed.x, parent.displayed.y));
+            }
             if self.windows.contains_key(&native.id) {
                 continue;
             }
@@ -1342,6 +2012,14 @@ impl Controller {
                     owner: None,
                     native: native.clone(),
                     displayed: native.bounds,
+                    client_origin: None,
+                    monitor: self.layout.primary,
+                    scale: self.layout.scale(self.layout.primary),
+                    strip: None,
+                    stream: None,
+                    pending_frame: None,
+                    retry_after: None,
+                    streaming: false,
                     surface: None,
                     preview: None,
                     sent: Vec::new(),
@@ -1367,7 +2045,14 @@ impl Controller {
                 .owner
                 .and_then(|id| self.windows.get(&id))
                 .filter(|window| window.native.pid == native.pid)
-                .map(|window| window.rail_id);
+                .map(|w| {
+                    (
+                        w.rail_id,
+                        w.monitor,
+                        w.scale,
+                        w.place_child(native, &self.layout, self.client_area),
+                    )
+                });
             let Some(entry) = self.windows.get_mut(&native.id) else {
                 continue;
             };
@@ -1378,28 +2063,66 @@ impl Controller {
             } else {
                 ShowState::Show
             };
-            let bounds = match entry.checked_placement {
+            let mut bounds = match entry.checked_placement {
                 Some((checked, area)) if checked != native.bounds && !native.minimized && !native.is_popup() => {
                     native.bounds.fit_inside(area)
                 }
                 _ => native.bounds,
             };
-            // Keep hit testing and Accessibility matching in native coordinates, not preview coordinates.
+            if let Some((_, monitor, scale, placed)) = owner {
+                entry.monitor = monitor;
+                entry.scale = scale;
+                bounds = placed;
+            } else if native.id != test_pattern::WINDOW_ID {
+                if native.is_popup() {
+                    bounds = entry.scale.rect(bounds);
+                } else {
+                    let grab = self.grab.as_mut().filter(|grab| grab.window == entry.rail_id);
+                    bounds = entry.place_document(&self.layout, bounds, self.client_area, grab, self.menu.as_ref());
+                }
+            }
+            let owner = owner.map(|(id, ..)| id);
             entry.native.bounds = native.bounds;
             let properties_changed =
                 entry.announced != Some(show_state) || entry.native != *native || entry.owner != owner;
-            if !properties_changed && entry.displayed == bounds {
+            let grab = self
+                .grab
+                .as_ref()
+                .filter(|g| g.window == entry.rail_id && g.kind.is_some());
+            let finishing = grab.is_some_and(|g| g.released);
+            if let Some(grab) = grab.filter(|g| {
+                !g.released
+                    && !native.minimized
+                    && (g.local
+                        || self.input.pressed_buttons & Button::Left.bit() != 0
+                            && self
+                                .client_status
+                                .is_some_and(|s| s.flags & ClientStatusPdu::ALLOW_LOCAL_MOVE_SIZE != 0))
+            }) {
+                if grab.kind != Some(MoveSizeType::Move) {
+                    entry.retire_stream();
+                    bounds = grab
+                        .resize_at(self.layout.point(self.client_pointer))
+                        .fit_inside(self.layout.desktop);
+                }
+                if !grab.forwarded_motion {
+                    continue;
+                }
+            }
+            if !properties_changed && entry.displayed == bounds && !finishing {
                 continue;
             }
             let is_new = entry.announced.is_none();
             if native.minimized {
-                entry.missing_image_deadline = None;
+                entry.retire_stream();
+                entry.sent.clear();
+                entry.valid.clear();
             }
             let old = entry.displayed;
-            if self.input.pressed_buttons & Button::Left.bit() != 0
-                && (old.width, old.height) != (bounds.width, bounds.height)
+            if (old.width, old.height) != (bounds.width, bounds.height)
                 && !native.minimized
                 && !native.is_popup()
+                && native.id != test_pattern::WINDOW_ID
                 && let Some(handle) = &self.gfx
             {
                 entry.preview_resize(handle, bounds);
@@ -1430,6 +2153,17 @@ impl Controller {
             }
         }
 
+        // A quick drag can end before its first geometry poll.
+        if self.input.pressed_buttons & Button::Left.bit() == 0
+            && self.grab.as_ref().is_none_or(|g| !g.local || g.released)
+            || self
+                .grab
+                .as_ref()
+                .is_some_and(|g| self.rail_window(g.window).is_none_or(|w| w.native.minimized))
+        {
+            self.end_local_move();
+            self.grab = None;
+        }
         let ids: Vec<_> = topmost_first_window_ids(current)
             .into_iter()
             .filter_map(|id| self.windows.get(&id).map(|window| window.rail_id))
@@ -1495,37 +2229,77 @@ impl Controller {
             .is_some_and(|gfx| gfx.lock().expect("graphics pipeline lock poisoned").is_ready())
     }
 
-    fn update_stream(&mut self, allowed: impl FnOnce(i32) -> bool) {
-        let interacting = Instant::now() < self.feedback_until || self.input.pressed_buttons & Button::Left.bit() != 0;
-        let target = self
-            .rail_window(self.active_window)
-            .filter(|window| interacting && window.needs_capture(&self.input))
-            .map(|window| &window.native)
-            .filter(|window| allowed(window.pid))
-            .map(|window| (window.id, window.pid, window.bounds));
-        match target {
-            None => self.window_stream = None,
-            Some(target) if !self.window_stream.as_ref().is_some_and(|stream| stream.matches(target)) => {
-                self.window_stream = Some(native::WindowStream::new(target));
+    fn update_streams(&mut self, allowed: bool, start: impl Fn(&Arc<native::WindowStream>)) -> anyhow::Result<()> {
+        let now = Instant::now();
+        let mut bytes = 0;
+        for (&id, window) in &mut self.windows {
+            if window.native.minimized || id == test_pattern::WINDOW_ID {
+                continue;
             }
-            Some(_) => {}
+            anyhow::ensure!(allowed, "window {id}: Screen Recording permission lost");
+            let pixels = window.displayed;
+            anyhow::ensure!(
+                (1..=8192).contains(&pixels.width) && (1..=8192).contains(&pixels.height),
+                "window {id}: unsupported capture dimensions {}x{}",
+                pixels.width,
+                pixels.height
+            );
+            bytes += u64::from(pixels.width) * u64::from(pixels.height) * 4;
+            anyhow::ensure!(
+                bytes <= MAX_FRAME_BYTES,
+                "window {id}: frame budget exceeded ({bytes} bytes)"
+            );
+            let target = (
+                id,
+                window.native.pid,
+                Bounds {
+                    height: pixels.height.saturating_sub(window.strip_height()),
+                    ..pixels
+                },
+            );
+            if window.stream.as_ref().is_some_and(|stream| !stream.matches(target)) {
+                window.retire_stream();
+            }
+            if !window.needs_capture(&self.input, self.grab.as_ref()) {
+                continue;
+            }
+            if let Some(error) = window.stream.as_ref().and_then(|stream| stream.failure()) {
+                warn!(id, %error, "Retrying interrupted window stream");
+                window.stream = None;
+                window.pending_frame = None;
+                window.streaming = false;
+                window.retry_after = Some(now + POLL_INTERVAL);
+            }
+            if window.stream.is_none() && window.retry_after.is_none_or(|retry| retry <= now) {
+                let stream = native::WindowStream::new(target);
+                debug!(id, ?pixels, scale = window.scale.percent(), "Starting window stream");
+                start(&stream);
+                window.stream = Some(stream);
+            }
         }
+        Ok(())
     }
 
     fn update_pixels(&mut self) {
-        let targets: Vec<_> = self
+        let captures = self
             .windows
-            .values()
-            .filter(|window| window.needs_capture(&self.input))
-            .map(|window| &window.native)
-            .map(|window| (window.id, window.pid, window.bounds))
+            .values_mut()
+            .filter(|w| w.needs_capture(&self.input, self.grab.as_ref()))
+            .filter_map(|w| {
+                let mut frame = w
+                    .stream
+                    .as_ref()
+                    .and_then(|stream| stream.take())
+                    .or_else(|| w.pending_frame.take())?;
+                if let Some(strip) = &mut w.strip
+                    && let Err(error) = strip.compose(&mut frame, w.displayed.height)
+                {
+                    return Some(Err(error));
+                }
+                Some(Ok(frame))
+            })
             .collect();
-        if targets.is_empty() {
-            self.finish_capture(Instant::now(), Ok(Vec::new()));
-        } else {
-            let stream = self.window_stream.as_ref().map(Arc::downgrade).unwrap_or_default();
-            self.pending_capture = Some(Box::pin(native::capture_windows(targets, stream)));
-        }
+        self.finish_capture(Instant::now(), captures);
     }
 
     fn finish_capture(&mut self, now: Instant, result: anyhow::Result<Vec<Capture>>) {
@@ -1546,14 +2320,21 @@ impl Controller {
         };
         // A sheet can disappear between discovery and capture without taking down the session.
         for (&id, window) in &mut self.windows {
-            if !window.needs_capture(&self.input) || captures.iter().any(|capture| capture.id == id) {
+            if captures.iter().any(|capture| capture.id == id) {
+                window.streaming = true;
+                window.pending_frame = None;
+            }
+            if !window.needs_capture(&self.input, self.grab.as_ref()) || window.streaming {
                 window.missing_image_deadline = None;
             } else if *window
                 .missing_image_deadline
                 .get_or_insert(now + native::CAPTURE_TIMEOUT)
                 <= now
             {
-                warn!(id, "Visible window stopped producing images; disconnecting the client");
+                warn!(
+                    id,
+                    "No complete window frame before capture deadline; disconnecting the client"
+                );
                 self.disconnect(ProtocolIndependentCode::RpcInitiatedDisconnect);
                 return;
             }
@@ -1623,11 +2404,17 @@ impl Controller {
         let mut remaining = MAX_STRIPS_PER_BATCH;
         for capture in captures {
             if remaining == 0 || gfx.should_backpressure() {
-                self.next_capture = Some(capture.id);
-                break;
+                self.next_capture.get_or_insert(capture.id);
+                if let Some(window) = self.windows.get_mut(&capture.id) {
+                    window.pending_frame = Some(capture);
+                }
+                continue;
             }
             if let Some(window) = self.windows.get_mut(&capture.id) {
-                Self::present(&mut gfx, window, capture, &mut remaining);
+                Self::present(&mut gfx, window, &capture, &mut remaining);
+                if window.sent != capture.bgra || !window.valid.iter().all(|v| *v) {
+                    window.pending_frame = Some(capture);
+                }
             }
         }
         if !gfx.has_pending_output() {
@@ -1661,7 +2448,7 @@ impl Controller {
         Ok(())
     }
 
-    fn present(gfx: &mut GraphicsPipelineServer, window: &mut RemoteWindow, capture: Capture, remaining: &mut u32) {
+    fn present(gfx: &mut GraphicsPipelineServer, window: &mut RemoteWindow, capture: &Capture, remaining: &mut u32) {
         let (Ok(width), Ok(height)) = (u16::try_from(capture.width), u16::try_from(capture.height)) else {
             return;
         };
@@ -1672,7 +2459,7 @@ impl Controller {
                 if let Some((surface, _, _)) = previous {
                     gfx.delete_surface(surface);
                 }
-                let Some(surface) = gfx.create_surface_with_format(width, height, PixelFormat::XRgb) else {
+                let Some(surface) = gfx.create_surface_with_format(width, height, PixelFormat::ARgb) else {
                     return;
                 };
                 if window.preview.is_none() {
@@ -1684,18 +2471,77 @@ impl Controller {
             }
         };
 
-        let row = usize::from(width) * 4;
+        let w = usize::from(width);
+        let row = w * 4;
         let rows_per_strip = (MAX_REGION_BYTES / row).max(1);
         let height_rows = usize::from(height);
         let strips = height_rows.div_ceil(rows_per_strip);
-        if window.sent.len() != capture.bgrx.len() || window.valid.len() != strips {
-            window.sent = vec![0; capture.bgrx.len()];
+        if window.sent.len() != capture.bgra.len() || window.valid.len() != strips {
+            window.sent = vec![0; capture.bgra.len()];
             window.valid = vec![false; strips];
             window.next_strip = 0;
         }
+        let slots = match gfx.max_frames_in_flight() {
+            0 => *remaining,
+            limit => (*remaining).min(limit.saturating_sub(gfx.frames_in_flight())),
+        };
+        let mut slots = usize::try_from(slots).expect("bounded frame count");
+        let diff = |sent: &[u8], pixels: &[u8]| {
+            let h = pixels.len() / row;
+            find_different_rects_sub::<4>(sent, row, w, h, pixels, row, w, h, 0, 0)
+        };
+        let mut packed = Vec::new();
+        let mut submit = |gfx: &mut GraphicsPipelineServer, rect: Rect| {
+            let region = ExclusiveRectangle {
+                left: u16::try_from(rect.x).expect("tile inside window"),
+                top: u16::try_from(rect.y).expect("tile inside window"),
+                right: u16::try_from(rect.x + rect.width).expect("tile inside window"),
+                bottom: u16::try_from(rect.y + rect.height).expect("tile inside window"),
+            };
+            let rows = &capture.bgra[rect.y * row..(rect.y + rect.height) * row];
+            let data = if rect.width == w {
+                rows
+            } else {
+                packed.clear();
+                for line in rows.chunks_exact(row) {
+                    packed.extend_from_slice(&line[rect.x * 4..(rect.x + rect.width) * 4]);
+                }
+                &packed
+            };
+            if let Err(error) = gfx.try_send_bgra_region(surface, data, region, 0) {
+                debug!(?error, "Window update deferred");
+                return false;
+            }
+            *remaining -= 1;
+            trace!(window = capture.id, bytes = data.len(), "Sent window region");
+            true
+        };
+        // A narrow scrolling column can span dozens of full-width strips.
+        // Split it by its own width only when the entire repaint fits in one batch.
+        if 1 < strips && window.preview.is_none() && window.valid.iter().all(|&valid| valid) {
+            if window.sent == capture.bgra {
+                return;
+            }
+            let rects = diff(&window.sent, &capture.bgra);
+            let chunk_rows = |rect: &Rect| (MAX_REGION_BYTES / (rect.width * 4)).max(1);
+            let frames: usize = rects.iter().map(|rect| rect.height.div_ceil(chunk_rows(rect))).sum();
+            if frames < strips && frames <= slots {
+                for rect in rects {
+                    let rows = chunk_rows(&rect);
+                    for offset in (0..rect.height).step_by(rows) {
+                        let part = Rect::new(rect.x, rect.y + offset, rect.width, rows.min(rect.height - offset));
+                        if !submit(gfx, part) {
+                            window.valid.fill(false);
+                            return;
+                        }
+                    }
+                }
+                window.sent.copy_from_slice(&capture.bgra);
+                return;
+            }
+        }
         // Continually changing upper rows must not starve the rest of a large window.
         let start = window.next_strip;
-        let mut packed = Vec::new();
         for strip in (start..strips).chain(0..start) {
             if window.preview.is_some() && window.valid[strip] {
                 break;
@@ -1703,56 +2549,33 @@ impl Controller {
             let row_start = strip * rows_per_strip;
             let row_end = (row_start + rows_per_strip).min(height_rows);
             let range = row_start * row..row_end * row;
-            let pixels = &capture.bgrx[range.clone()];
+            let pixels = &capture.bgra[range.clone()];
             let sent = &mut window.sent[range];
             if window.valid[strip] && sent == pixels {
                 continue;
             }
-            if *remaining == 0 || gfx.should_backpressure() {
+            if slots == 0 || gfx.should_backpressure() {
                 break;
             }
-            let w = usize::from(width);
-            let h = row_end - row_start;
             let rects = if window.valid[strip] {
-                find_different_rects_sub::<4>(sent, row, w, h, pixels, row, w, h, 0, 0)
+                diff(sent, pixels)
             } else {
                 Vec::new()
             };
             // Send a strip in one frame if its individual edits would exhaust the acknowledgement window.
             // Otherwise a busy left edge could indefinitely starve updates on the right.
-            let slots = match gfx.max_frames_in_flight() {
-                0 => *remaining,
-                limit => (*remaining).min(limit.saturating_sub(gfx.frames_in_flight())),
-            };
-            let whole = [Rect::new(0, 0, w, h)];
-            let rects = if rects.is_empty() || usize::try_from(slots).expect("bounded frame count") < rects.len() {
+            let whole = [Rect::new(0, 0, w, row_end - row_start)];
+            let rects = if rects.is_empty() || slots < rects.len() {
                 &whole[..]
             } else {
                 &rects
             };
             for rect in rects {
-                let region = ExclusiveRectangle {
-                    left: u16::try_from(rect.x).expect("tile inside window"),
-                    top: u16::try_from(row_start + rect.y).expect("tile inside window"),
-                    right: u16::try_from(rect.x + rect.width).expect("tile inside window"),
-                    bottom: u16::try_from(row_start + rect.y + rect.height).expect("tile inside window"),
-                };
-                let rows = &pixels[rect.y * row..(rect.y + rect.height) * row];
-                let data = if rect.width == w {
-                    rows
-                } else {
-                    packed.clear();
-                    for line in rows.chunks_exact(row) {
-                        packed.extend_from_slice(&line[rect.x * 4..(rect.x + rect.width) * 4]);
-                    }
-                    &packed
-                };
-                if let Err(error) = gfx.try_send_uncompressed_region(surface, data, region, 0) {
-                    debug!(?error, "Window update deferred");
+                if !submit(gfx, rect.clone().add_xy(0, row_start)) {
+                    window.valid[strip] = false;
                     return;
                 }
-                *remaining -= 1;
-                trace!(window = capture.id, strip, bytes = data.len(), "Sent window region");
+                slots -= 1;
             }
             sent.copy_from_slice(pixels);
             window.valid[strip] = true;
@@ -1769,6 +2592,10 @@ impl Controller {
             window.preview = None;
         }
     }
+}
+
+fn clamp_point(point: i32) -> u16 {
+    u16::try_from(point.max(0)).unwrap_or(u16::MAX)
 }
 
 fn window_order_batches(orders: Vec<WindowingOrder>) -> Vec<Vec<WindowingOrder>> {
@@ -1878,6 +2705,7 @@ mod tests {
     use ironrdp_egfx::pdu::{CapabilitiesV107Flags, CapabilitySet};
 
     use super::*;
+    use crate::native::menu::MenuItem;
 
     fn controller() -> Controller {
         let config = Config {
@@ -1901,9 +2729,11 @@ mod tests {
     #[tokio::test]
     async fn keyboard_layout_and_caps_lock_belong_to_one_connection() {
         let mut controller = controller();
-        let layout = || ControllerEvent::KeyboardLayout {
+        Arc::get_mut(&mut controller.config).unwrap().client_keyboard_layout = true;
+        let layout = || ControllerEvent::Client {
             generation: 1,
             klid: 0x0407,
+            layout: Ok(Layout::single(1440, 900, Scale::ONE)),
         };
         controller.handle(layout()).await;
         controller
@@ -1929,7 +2759,7 @@ mod tests {
     fn pause_does_not_press_control() {
         let mut controller = controller();
         let pattern = TestPattern::new();
-        let before = pattern.render().bgrx;
+        let before = pattern.render().bgra;
         controller.test_pattern = Some(pattern);
         for (code, extended1) in [(0x1D, true), (0x45, false)] {
             controller.on_keyboard(KeyboardEvent::Pressed {
@@ -1938,7 +2768,7 @@ mod tests {
                 extended1,
             });
         }
-        assert!(controller.test_pattern.as_ref().unwrap().render().bgrx == before);
+        assert!(controller.test_pattern.as_ref().unwrap().render().bgra == before);
     }
 
     // oracle: mutant a second low surrogate reuses a completed pair and produces a phantom key press
@@ -1950,9 +2780,9 @@ mod tests {
         controller.on_keyboard(KeyboardEvent::UnicodePressed(0xD83E));
         controller.on_keyboard(KeyboardEvent::UnicodePressed(0xDDEA));
         let after_pair = controller.test_pattern.as_ref().unwrap().render();
-        assert!(before.bgrx != after_pair.bgrx);
+        assert!(before.bgra != after_pair.bgra);
         controller.on_keyboard(KeyboardEvent::UnicodePressed(0xDDEA));
-        assert!(controller.test_pattern.as_ref().unwrap().render().bgrx == after_pair.bgrx);
+        assert!(controller.test_pattern.as_ref().unwrap().render().bgra == after_pair.bgra);
     }
 
     // oracle: spec MS-RDPERP §3.3.5.2.5.1 Processing Activate PDU
@@ -1974,7 +2804,7 @@ mod tests {
             }))
             .await;
         controller.on_keyboard(KeyboardEvent::UnicodePressed(65));
-        assert!(controller.test_pattern.unwrap().render().bgrx != before.bgrx);
+        assert!(controller.test_pattern.unwrap().render().bgra != before.bgra);
     }
 
     // oracle: mutant hovering over the test pattern diverts keyboard input from the active document
@@ -1989,7 +2819,7 @@ mod tests {
         controller.window_orders(&[window(42, 0), native]);
         controller.on_mouse(MouseEvent::Move { x: 150, y: 150 }, Instant::now());
         controller.on_keyboard(KeyboardEvent::UnicodePressed(65));
-        assert!(controller.test_pattern.as_ref().unwrap().render().bgrx == before.bgrx);
+        assert!(controller.test_pattern.as_ref().unwrap().render().bgra == before.bgra);
         controller.on_mouse(
             MouseEvent::Button {
                 x: 150,
@@ -2001,14 +2831,14 @@ mod tests {
         );
         let clicked = controller.test_pattern.as_ref().unwrap().render();
         controller.on_keyboard(KeyboardEvent::UnicodePressed(65));
-        assert!(controller.test_pattern.unwrap().render().bgrx != clicked.bgrx);
+        assert!(controller.test_pattern.unwrap().render().bgra != clicked.bgra);
     }
 
     // oracle: spec MS-RDPERP §2.2.2.6.3 Client System Command PDU and §2.2.1.3.1.2.1 New or Existing Window
     #[tokio::test]
     async fn repeated_maximize_preserves_the_original_window_across_reconnect() {
         let mut controller = controller();
-        controller.desktop_size = (1440, 900);
+        controller.layout = Layout::single(1440, 900, Scale::ONE);
         controller.test_pattern = Some(TestPattern::new());
         let (id, original) = snapshot(&mut controller);
         let command = |command| RailPdu::SystemCommand(ironrdp_rail::SystemCommandPdu { window_id: id, command });
@@ -2106,6 +2936,50 @@ mod tests {
         }
     }
 
+    // oracle: reference TextEdit shifts its window six points to fit a wider Print sheet on the Mac.
+    #[test]
+    fn fitting_a_sheet_does_not_move_the_client_document() {
+        for (origin, expected_parent, expected_sheet) in
+            [(None, (74, 103), (0, 135)), (Some((755, 50)), (755, 50), (675, 82))]
+        {
+            let mut controller = controller();
+            controller.layout = Layout::single(1728, 806, Scale::ONE);
+            let mut doc = window(42, 0);
+            doc.bounds = Bounds {
+                x: 74,
+                y: 103,
+                width: 620,
+                height: 430,
+            };
+            controller.window_orders(core::slice::from_ref(&doc));
+            controller.fit_windows(controller.layout.desktop);
+            controller.windows.get_mut(&42).unwrap().client_origin = origin;
+            controller.window_orders(core::slice::from_ref(&doc));
+            let mut sheet = window(43, 0);
+            sheet.owner = Some(42);
+            sheet.bounds = Bounds {
+                x: 0,
+                y: 135,
+                width: 780,
+                height: 525,
+            };
+            doc.bounds.x = 80;
+            controller.window_orders(&[sheet, doc.clone()]);
+            let parent = controller.windows[&42].displayed;
+            let child = controller.windows[&43].displayed;
+            assert_eq!((parent.x, parent.y), expected_parent);
+            assert_eq!((child.x, child.y), expected_sheet);
+            assert_eq!(
+                controller.windows[&43].native_point((child.x + 643, child.y + 493)),
+                (643, 628)
+            );
+            controller.fit_windows(controller.layout.desktop);
+            doc.bounds.x = 74;
+            controller.window_orders(&[doc]);
+            assert_eq!(controller.windows[&42].displayed, parent, "origin: {origin:?}");
+        }
+    }
+
     // oracle: spec MS-RDPERP §2.2.1.3.1.2.1 New or Existing Window (OwnerWindowId)
     // oracle: mutant a reconnect announces Go to Folder before the Save sheet it belongs to
     #[test]
@@ -2159,47 +3033,44 @@ mod tests {
         (controller, client, rx)
     }
 
-    // oracle: mutant a stream follows a reused window number or continues after a focus change
+    // oracle: mutant focus changes restart a background document or a reused window number keeps its old stream.
     #[test]
-    fn window_stream_is_scoped_to_the_interacting_window() {
+    fn window_stream_follows_identity_and_pixel_size_not_focus_or_position() {
         let mut controller = controller();
         let mut active = window(42, 0);
         controller.window_orders(&[active.clone(), window(43, 0)]);
-        controller.update_stream(|_| true);
-        assert!(controller.window_stream.is_none());
-        controller.feedback_until = Instant::now() + Duration::from_secs(1);
-        controller.update_stream(|_| true);
-        let first = Arc::downgrade(controller.window_stream.as_ref().unwrap());
-        assert!(first.upgrade().unwrap().matches((42, active.pid, active.bounds)));
+        controller.update_streams(true, |_| {}).unwrap();
+        let first = Arc::downgrade(controller.windows[&42].stream.as_ref().unwrap());
+        let other = Arc::downgrade(controller.windows[&43].stream.as_ref().unwrap());
+        active.bounds.x += 10;
+        controller.window_orders(&[window(43, 0), active.clone()]);
+        controller.update_streams(true, |_| panic!("stream restarted")).unwrap();
         active.bounds.width += 1;
         controller.window_orders(&[active.clone()]);
-        controller.update_stream(|_| true);
+        controller.update_streams(true, |_| {}).unwrap();
         assert!(first.upgrade().is_none());
-        let resized = Arc::downgrade(controller.window_stream.as_ref().unwrap());
+        assert!(other.upgrade().is_none());
+        let resized = Arc::downgrade(controller.windows[&42].stream.as_ref().unwrap());
         active.pid += 1;
         controller.window_orders(&[active]);
-        controller.update_stream(|_| true);
+        controller.update_streams(true, |_| {}).unwrap();
         assert!(resized.upgrade().is_none());
-        assert!(controller.window_stream.is_some());
-        controller.update_stream(|_| false);
-        assert!(controller.window_stream.is_none());
+        assert!(controller.update_streams(false, |_| {}).is_err());
     }
 
-    // oracle: mutant without incoming input, a stalled screenshot delays stream shutdown until timeout
+    // oracle: mutant without incoming input, a stalled stream stays alive after disconnect.
     #[tokio::test]
     async fn disconnect_cancels_a_stalled_capture_without_waiting_for_input() {
         let (mut controller, _client, _output) = connected_controller();
         let (_tx, rx) = mpsc::channel(1);
         let (end, ended) = watch::channel(None);
-        let (guard, dropped) = oneshot::channel::<()>();
-        controller.pending_capture = Some(Box::pin(async move {
-            let _guard = guard;
-            core::future::pending().await
-        }));
+        controller.window_orders(&[window(42, 0)]);
+        controller.update_streams(true, |_| {}).unwrap();
+        let stream = Arc::downgrade(controller.windows[&42].stream.as_ref().unwrap());
         end.send_replace(Some(ConnectionEnd::Disconnected(controller.generation)));
         tokio::select! {
             _ = controller.run(rx, ended) => panic!("controller stopped"),
-            result = tokio::time::timeout(Duration::from_secs(1), dropped) => assert!(matches!(result, Ok(Err(_)))),
+            () = tokio::time::sleep(POLL_INTERVAL) => assert!(stream.upgrade().is_none()),
         }
     }
 
@@ -2216,7 +3087,7 @@ mod tests {
                 id: 42,
                 width: 1,
                 height: 1,
-                bgrx: vec![1, 2, 3, 0],
+                bgra: vec![1, 2, 3, 0],
             }]),
         );
         assert!(matches!(output.try_recv(), Ok(ServerEvent::Disconnect(_))));
@@ -2230,7 +3101,6 @@ mod tests {
 
         let (mut controller, _client, mut output) = connected_controller();
         controller.desktop_synchronized();
-        controller.pending_capture = Some(Box::pin(core::future::pending()));
         let (tx, rx) = mpsc::channel(1);
         let (end, ended) = watch::channel(None);
         let mut input = crate::server::Input(tx, end);
@@ -2574,14 +3444,14 @@ mod tests {
             hot_y: 0,
             data: vec![255; 8],
         };
-        controller.update_pointer(|_, _, _| Some(shape(0)));
+        controller.update_pointer(|_, _, _, _| Some(shape(0)));
         assert_eq!(rx.borrow_and_update().as_ref().unwrap().hot_x, 0);
-        controller.update_pointer(|_, _, _| Some(shape(0)));
+        controller.update_pointer(|_, _, _, _| Some(shape(0)));
         assert!(!rx.has_changed().unwrap());
-        controller.update_pointer(|_, _, _| Some(shape(1)));
+        controller.update_pointer(|_, _, _, _| Some(shape(1)));
         assert!(rx.has_changed().unwrap());
         controller.window_orders(&[]);
-        controller.update_pointer(|_, _, _| panic!("sampled outside published windows"));
+        controller.update_pointer(|_, _, _, _| panic!("sampled outside published windows"));
         assert!(rx.borrow_and_update().is_none());
     }
 
@@ -2595,6 +3465,7 @@ mod tests {
             .handle(ControllerEvent::Graphics {
                 generation: current_generation(),
                 handle: Arc::new(std::sync::Mutex::new(gfx)),
+                resize: watch::channel(controller.layout.size()).0,
                 pointer: None,
                 deadline: Instant::now(),
             })
@@ -2663,7 +3534,6 @@ mod tests {
     async fn discarded_desktop_snapshot_disconnects_before_pixels() {
         let (mut controller, _client, mut rx) = connected_controller();
         controller.test_pattern = Some(TestPattern::new());
-        controller.poll_count = CAPTURE_EVERY - 1;
         tokio::join!(controller.poll(false), async {
             let request = rx.recv().await.unwrap();
             assert!(matches!(request, ServerEvent::WindowingOrders(_)));
@@ -2719,7 +3589,7 @@ mod tests {
             id: 42,
             width: 1,
             height: 1,
-            bgrx: vec![value; 4],
+            bgra: vec![value; 4],
         };
         controller.finish_capture(Instant::now(), Ok(vec![capture(0)]));
         let ServerEvent::DynamicChannelWithCompletion { completion, .. } = rx.try_recv().unwrap() else {
@@ -2764,7 +3634,7 @@ mod tests {
                 id: 42,
                 width: 1,
                 height: 1,
-                bgrx: vec![seconds; 4],
+                bgra: vec![seconds; 4],
             };
             controller.finish_capture(start + Duration::from_secs(u64::from(seconds)), Ok(vec![image]));
         };
@@ -2796,7 +3666,7 @@ mod tests {
             id: 42,
             width: 1,
             height: 1,
-            bgrx: vec![0; 4],
+            bgra: vec![0; 4],
         };
         controller.finish_capture(Instant::now(), Ok(vec![capture()]));
         let ServerEvent::DynamicChannelWithCompletion { completion, .. } = rx.try_recv().unwrap() else {
@@ -2806,6 +3676,227 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(ServerEvent::Disconnect(_))));
         assert!(completion.is_closed());
         assert!(!controller.desktop_hooked);
+    }
+
+    // oracle: reference mstsc requested 200% desktop and 180% device scale for a 3456x1912 desktop.
+    #[tokio::test]
+    async fn retina_document_and_pointer_share_one_scale() {
+        let mut controller = controller();
+        let mut info =
+            ironrdp_server::ConnectionInfo::new(0, ironrdp_pdu::gcc::KeyboardType::IBM_ENHANCED, String::new());
+        info.desktop_scale_factor = Some(200);
+        info.device_scale_factor = Some(180);
+        info.client_desktop_size = DesktopSize {
+            width: 3456,
+            height: 1912,
+        };
+        controller.set_layout(Layout::initial(&info));
+        let mut doc = window(42, 0);
+        doc.bounds = Bounds {
+            x: 100,
+            y: 50,
+            width: 620,
+            height: 430,
+        };
+        controller.window_orders(&[doc]);
+        let displayed = controller.windows[&42].displayed;
+        assert_eq!((displayed.width, displayed.height), (1240, 860));
+        controller.client_pointer = (480, 130);
+        controller.pointer = Some(watch::channel(None).0);
+        let mut hit = None;
+        controller.update_pointer(|_, x, y, _| {
+            hit = Some((x, y));
+            None
+        });
+        assert_eq!(hit, Some((240, 65)));
+    }
+
+    // oracle: reference mstsc dragged a 620x430 TextEdit window to the corner of a 3456x1816 work area.
+    #[tokio::test]
+    async fn client_drag_survives_native_edge_correction() {
+        let mut controller = controller();
+        controller
+            .on_rail(RailPdu::ClientSystemParameters(
+                ironrdp_rail::ClientSystemParametersPdu {
+                    parameter: ClientSystemParameter::WorkArea(ironrdp_rail::SystemParameterRectangle {
+                        left: 0,
+                        top: 0,
+                        right: 3456,
+                        bottom: 1816,
+                    }),
+                },
+            ))
+            .await;
+        let mut doc = window(42, 0);
+        doc.bounds = Bounds {
+            x: 280,
+            y: 110,
+            width: 620,
+            height: 430,
+        };
+        controller.window_orders(core::slice::from_ref(&doc));
+        controller.desktop_synchronized();
+        let work = Bounds {
+            x: 0,
+            y: 30,
+            width: 1728,
+            height: 686,
+        };
+        controller.fit_windows(work);
+        controller.client_pointer = (420, 125);
+        controller.grab = Some(PointerGrab::new(&controller.windows[&42], (420, 125)));
+        controller.input.pressed_buttons = Button::Left.bit();
+        controller.client_pointer = (2976, 1401);
+        controller.grab.as_mut().unwrap().track((2976, 1401));
+        doc.bounds.x = 2836;
+        doc.bounds.y = 1368;
+        let orders = controller.window_orders(core::slice::from_ref(&doc));
+        controller.input.pressed_buttons = 0;
+        let Some(WindowingOrder::Window(WindowOrder {
+            body: WindowOrderBody::State(state),
+            ..
+        })) = orders.first()
+        else {
+            panic!("missing window position");
+        };
+        assert_eq!(state.window_offset, Some(WindowPoint { x: 2836, y: 1386 }));
+        doc.bounds.x = 1108;
+        doc.bounds.y = 286;
+        assert!(controller.window_orders(core::slice::from_ref(&doc)).is_empty());
+        assert!(controller.window_at(1200, 300).is_none());
+        let (tx, _rx) = watch::channel(None);
+        controller.pointer = Some(tx);
+        let mut sample = None;
+        controller.update_pointer(|_, x, y, _| {
+            sample = Some((x, y));
+            None
+        });
+        assert_eq!(sample, Some((1248, 301)));
+        controller.fit_windows(work);
+        // oracle: mutant retaining a client position forever hides later application moves.
+        doc.bounds.x = 350;
+        doc.bounds.y = 160;
+        let orders = controller.window_orders(&[doc]);
+        let Some(WindowingOrder::Window(WindowOrder {
+            body: WindowOrderBody::State(state),
+            ..
+        })) = orders.first()
+        else {
+            panic!("missing application move");
+        };
+        assert_eq!(state.window_offset, Some(WindowPoint { x: 350, y: 160 }));
+    }
+
+    // oracle: spec MS-RDPERP §3.2.5.2.7.3 and §3.3.5.2.6.3 (Window Move ends a local gesture).
+    #[tokio::test]
+    async fn local_window_move_can_end_without_a_second_mouse_up() {
+        let (mut controller, _, _events) = connected_controller();
+        controller.layout = Layout::single(1920, 1080, Scale::ONE);
+        let mut doc = window(42, 0);
+        doc.bounds.width = 620;
+        doc.bounds.height = 430;
+        controller.window_orders(core::slice::from_ref(&doc));
+        controller.desktop_synchronized();
+        let mut grab = PointerGrab::new(&controller.windows[&42], (140, 15));
+        grab.kind = Some(MoveSizeType::Move);
+        grab.local = true;
+        let window_id = grab.window;
+        controller.grab = Some(grab);
+        controller
+            .on_rail(RailPdu::WindowMove(ironrdp_rail::WindowMovePdu {
+                window_id,
+                rectangle: ironrdp_rail::Rectangle {
+                    left: 500,
+                    top: 200,
+                    right: 1120,
+                    bottom: 630,
+                },
+            }))
+            .await;
+        controller.window_orders(&[doc]);
+        let placed = controller.windows[&42].displayed;
+        assert_eq!((placed.x, placed.y), (500, 200));
+        assert!(controller.grab.is_none());
+    }
+
+    // oracle: reference a 620x430-point document spans 1240x860 at 200% and 930x645 at 150%.
+    #[test]
+    fn crossing_to_a_left_monitor_keeps_the_grabbed_point_until_removal() {
+        use ironrdp_displaycontrol::pdu::{DeviceScaleFactor, MonitorLayoutEntry};
+
+        let mut controller = controller();
+        let primary = MonitorLayoutEntry::new_primary(1920, 1080)
+            .unwrap()
+            .with_desktop_scale_factor(200)
+            .unwrap()
+            .with_device_scale_factor(DeviceScaleFactor::Scale180Percent);
+        let left = MonitorLayoutEntry::new_secondary(1600, 1080)
+            .unwrap()
+            .with_position(-1600, 0)
+            .unwrap()
+            .with_desktop_scale_factor(150)
+            .unwrap()
+            .with_device_scale_factor(DeviceScaleFactor::Scale140Percent);
+        let request = DisplayControlMonitorLayout::new(&[left, primary.clone()]).unwrap();
+        controller.set_layout(controller.layout.changed(&request));
+        let mut doc = window(42, 0);
+        doc.bounds = Bounds {
+            x: 100,
+            y: 50,
+            width: 620,
+            height: 430,
+        };
+        controller.window_orders(core::slice::from_ref(&doc));
+        controller.desktop_synchronized();
+        let mut grab = PointerGrab::new(&controller.windows[&42], (480, 130));
+        grab.kind = Some(MoveSizeType::Move);
+        grab.track((-340, 130));
+        controller.grab = Some(grab);
+        controller.input.pressed_buttons = Button::Left.bit();
+        controller.window_orders(core::slice::from_ref(&doc));
+        assert_eq!(controller.windows[&42].displayed.width, 1240);
+        controller.grab.as_mut().unwrap().track((-900, 130));
+        controller.input.pressed_buttons = 0;
+        controller.window_orders(core::slice::from_ref(&doc));
+        let placed = controller.windows[&42].displayed;
+        assert_eq!((placed.width, placed.height), (930, 645));
+        assert_eq!((placed.x, placed.y), (-1110, 107));
+        assert_eq!(
+            controller.windows[&42].native_point(controller.layout.point((700, 130))),
+            (240, 65)
+        );
+        assert!(controller.window_orders(core::slice::from_ref(&doc)).is_empty());
+        let removed = DisplayControlMonitorLayout::new(&[primary]).unwrap();
+        controller.set_layout(controller.layout.changed(&removed));
+        controller.window_orders(&[doc]);
+        let placed = controller.windows[&42].displayed;
+        assert_eq!((placed.x, placed.width, placed.height), (0, 1240, 860));
+    }
+
+    // oracle: reference TextEdit clamps a corner resize to a minimum of 115x46 points.
+    #[test]
+    fn constrained_top_left_resize_keeps_the_opposite_corner() {
+        let mut controller = controller();
+        controller.layout = Layout::single(1600, 900, Scale::ONE);
+        let mut doc = window(42, 0);
+        doc.bounds = Bounds {
+            x: 100,
+            y: 100,
+            width: 620,
+            height: 430,
+        };
+        controller.window_orders(core::slice::from_ref(&doc));
+        let mut grab = PointerGrab::new(&controller.windows[&42], (102, 102));
+        grab.kind = Some(MoveSizeType::TopLeft);
+        grab.local = true;
+        grab.released = true;
+        controller.grab = Some(grab);
+        controller.windows.get_mut(&42).unwrap().client_origin = Some((700, 510));
+        doc.bounds.width = 115;
+        doc.bounds.height = 46;
+        controller.window_orders(&[doc]);
+        let b = controller.windows[&42].displayed;
+        assert_eq!((b.x, b.y), (605, 484));
     }
 
     // oracle: reference TextEdit reached (947,281) during a drag but only (910,261) fits on the Mac.
@@ -2890,6 +3981,159 @@ mod tests {
         assert!(state.show_state.is_none() && state.style.is_none());
     }
 
+    // oracle: reference TextEdit has a 32-point title bar and a 620 by 430 point document.
+    // oracle: mutant inserting the menu scales the document, offsets the title or maps a click to the wrong row.
+    #[test]
+    fn application_menu_preserves_the_document_below_the_title() {
+        let mut controller = controller();
+        controller.layout = Layout::single(3456, 1918, Scale::ONE);
+        let mut doc = window(42, 0);
+        doc.bounds = Bounds {
+            x: 90,
+            y: 82,
+            width: 620,
+            height: 430,
+        };
+        controller.menu = Some(MenuBar {
+            window: 42,
+            pid: doc.pid,
+            title_height: 32,
+            items: vec![MenuItem {
+                title: "File".into(),
+                width: 42,
+                enabled: true,
+            }],
+            selected: None,
+        });
+        controller.window_orders(core::slice::from_ref(&doc));
+        let w = &controller.windows[&42];
+        assert_eq!(w.displayed.height, 454);
+        assert_eq!(w.native_point((100, 98)), (100, 98));
+        assert_eq!(w.native_point((100, 138)), (100, 114));
+        assert_eq!(w.native_point((709, 535)), (709, 511));
+        controller.menu = None;
+        controller.window_orders(&[doc]);
+        assert_eq!(controller.windows[&42].displayed.height, 430);
+    }
+
+    // oracle: reference TextEdit File is at (113, 31) on the Mac regardless of the document position.
+    // oracle: mutant a menu opens at the Mac screen origin or its submenu loses its offset after a client move.
+    #[test]
+    fn native_dropdown_follows_the_client_label_and_keeps_submenu_offsets() {
+        let mut controller = controller();
+        controller.layout = Layout::single(1920, 1080, Scale::ONE);
+        let mut doc = window(42, 0);
+        doc.bounds = Bounds {
+            x: 90,
+            y: 82,
+            width: 620,
+            height: 430,
+        };
+        let mut file = window(43, 101);
+        file.owner = Some(42);
+        file.bounds = Bounds {
+            x: 113,
+            y: 31,
+            width: 271,
+            height: 414,
+        };
+        let mut submenu = window(44, 101);
+        submenu.owner = Some(42);
+        submenu.bounds = Bounds {
+            x: 380,
+            y: 79,
+            width: 200,
+            height: 90,
+        };
+        controller.menu = Some(MenuBar {
+            window: 42,
+            pid: doc.pid,
+            title_height: 32,
+            items: vec![
+                MenuItem {
+                    title: "TextEdit".into(),
+                    width: 73,
+                    enabled: true,
+                },
+                MenuItem {
+                    title: "File".into(),
+                    width: 42,
+                    enabled: true,
+                },
+            ],
+            selected: Some((1, file.bounds)),
+        });
+        controller.window_orders(core::slice::from_ref(&doc));
+        controller.windows.get_mut(&42).unwrap().client_origin = Some((700, 200));
+        controller.window_orders(&[submenu, file, doc]);
+        let file = &controller.windows[&43];
+        assert_eq!((file.displayed.x, file.displayed.y), (773, 256));
+        assert_eq!(file.native_point((780, 268)), (120, 43));
+        let submenu = controller.windows[&44].displayed;
+        assert_eq!((submenu.x, submenu.y), (1040, 304));
+    }
+
+    // oracle: reference TextEdit's 268 by 534 point Edit menu on a 200% desktop with a 1822-pixel work area.
+    // oracle: mutant clamping the menu upward puts Cut under the pointer that opened Edit.
+    #[test]
+    fn tall_dropdown_leaves_its_heading_clickable_near_the_taskbar() {
+        let mut controller = controller();
+        controller.layout = Layout::single(1728, 911, Scale::ONE);
+        let mut doc = window(42, 0);
+        doc.bounds = Bounds {
+            x: 1050,
+            y: 425,
+            width: 650,
+            height: 455,
+        };
+        let mut edit = window(43, 101);
+        edit.owner = Some(doc.id);
+        edit.bounds = Bounds {
+            x: 155,
+            y: 31,
+            width: 268,
+            height: 534,
+        };
+        controller.menu = Some(MenuBar {
+            window: doc.id,
+            pid: doc.pid,
+            title_height: 32,
+            items: vec![MenuItem {
+                title: "Edit".into(),
+                width: 44,
+                enabled: true,
+            }],
+            selected: Some((0, edit.bounds)),
+        });
+        controller.window_orders(&[edit, doc]);
+        assert_eq!(controller.window_at(1072, 469).unwrap().native.id, 42);
+        let dropdown = controller.windows[&43].displayed;
+        assert!(0 <= dropdown.y && dropdown.y + 534 <= 911);
+        assert!(0 <= dropdown.x && dropdown.x + 268 <= 1728);
+    }
+
+    // oracle: spec MS-RDPEGFX §3.3.5.1 (only the Alpha codec updates opacity on a mapped window).
+    #[test]
+    fn window_opacity_survives_a_single_frame_budget_and_alpha_only_changes() {
+        let (mut controller, mut client, mut rx) = connected_controller();
+        controller.window_orders(&[window(42, 0)]);
+        let gfx = controller.gfx.clone().unwrap();
+        gfx.lock().unwrap().set_max_frames_in_flight(1);
+        for edge in [0, 128, 255] {
+            let capture = Capture {
+                id: 42,
+                width: 3,
+                height: 1,
+                bgra: vec![0, 0, 0, edge, 10, 20, 30, 64, 40, 50, 60, 255],
+            };
+            controller.finish_capture(Instant::now(), Ok(vec![capture]));
+            deliver_graphics(&mut client, &gfx, rx.try_recv().unwrap());
+            let updates = client.drain_window_updates();
+            let row = &updates.last().expect("missing opacity update").data;
+            assert_eq!(row, &[0, 0, 0, edge, 30, 20, 10, 64, 60, 50, 40, 255]);
+        }
+    }
+
     // oracle: spec MS-RDPEGFX §3.3.5.23 Processing an RDPGFX_MAP_SURFACE_TO_SCALED_WINDOW_PDU message
     #[test]
     fn live_resize_previews_the_previous_image_before_the_next_capture() {
@@ -2902,7 +4146,7 @@ mod tests {
             id: 42,
             width: 1,
             height: 1,
-            bgrx: vec![3, 2, 1, 0],
+            bgra: vec![3, 2, 1, 128],
         };
         controller.finish_capture(Instant::now(), Ok(vec![pixel]));
         deliver_graphics(&mut client, &gfx, rx.try_recv().unwrap());
@@ -2917,9 +4161,9 @@ mod tests {
         let updates = client.drain_window_updates();
         let preview = updates.last().unwrap();
         assert_eq!((preview.width, preview.height), (3, 2));
-        assert_eq!(preview.data, [1, 2, 3, 255].repeat(6));
+        assert_eq!(preview.data, [1, 2, 3, 128].repeat(6));
 
-        // A long resize intentionally skips screenshots while the preview supplies the pixels.
+        // A long resize uses the preview until the new stream starts.
         let now = Instant::now();
         controller.finish_capture(now, Ok(Vec::new()));
         controller.finish_capture(now + Duration::from_secs(6), Ok(Vec::new()));
@@ -2938,7 +4182,7 @@ mod tests {
             id: 42,
             width,
             height,
-            bgrx: vec![value; usize::try_from(width * height * 4).unwrap()],
+            bgra: vec![value; usize::try_from(width * height * 4).unwrap()],
         };
         controller.finish_capture(Instant::now(), Ok(vec![image(1, 1, 0)]));
         deliver_graphics(&mut client, &gfx, rx.try_recv().unwrap());
@@ -2962,7 +4206,7 @@ mod tests {
         controller.finish_capture(Instant::now(), Ok(vec![image(256, 61, 77)]));
         deliver_graphics(&mut client, &gfx, rx.try_recv().unwrap());
         let updates = client.drain_window_updates();
-        assert_eq!(updates.last().unwrap().data, [77, 77, 77, 255].repeat(256 * 61));
+        assert_eq!(updates.last().unwrap().data, [77; 4].repeat(256 * 61));
         assert_eq!(gfx.lock().unwrap().surface_ids().count(), 1);
     }
 
@@ -2981,7 +4225,7 @@ mod tests {
                 id: 42,
                 width,
                 height: 1,
-                bgrx: vec![0; usize::try_from(width).unwrap() * 4],
+                bgra: vec![0; usize::try_from(width).unwrap() * 4],
             };
             controller.finish_capture(Instant::now(), Ok(vec![capture]));
             deliver_graphics(&mut client, &gfx, rx.try_recv().unwrap());
@@ -3007,21 +4251,21 @@ mod tests {
         let (mut controller, mut client, mut rx) = connected_controller();
         controller.window_orders(&[window(42, 0)]);
         let gfx = controller.gfx.clone().unwrap();
-        let mut pixels = vec![0; 513 * 7 * 4];
+        let mut pixels = [0, 0, 0, 255].repeat(513 * 7);
         let mut paint = |pixels: &[u8]| {
             let capture = Capture {
                 id: 42,
                 width: 513,
                 height: 7,
-                bgrx: pixels.to_vec(),
+                bgra: pixels.to_vec(),
             };
             controller.finish_capture(Instant::now(), Ok(vec![capture]));
             deliver_graphics(&mut client, &gfx, rx.try_recv().unwrap());
             client.drain_window_updates()
         };
         let _ = paint(&pixels);
-        pixels[..4].copy_from_slice(&[1, 2, 3, 0]);
-        pixels.last_chunk_mut::<4>().unwrap().copy_from_slice(&[4, 5, 6, 0]);
+        pixels[..4].copy_from_slice(&[1, 2, 3, 255]);
+        pixels.last_chunk_mut::<4>().unwrap().copy_from_slice(&[4, 5, 6, 255]);
         let updates = paint(&pixels);
         assert!(updates.iter().all(|u| u.region.right <= 256 || u.region.left > 256));
         let left = updates.iter().find(|u| u.region.left == 0).unwrap();
@@ -3031,10 +4275,50 @@ mod tests {
 
         // A single available frame must still deliver both edits before the next capture.
         gfx.lock().unwrap().set_max_frames_in_flight(1);
-        pixels.fill(0);
+        pixels[..4].copy_from_slice(&[0, 0, 0, 255]);
+        pixels.last_chunk_mut::<4>().unwrap().copy_from_slice(&[0, 0, 0, 255]);
         let updates = paint(&pixels);
         let update = updates.last().unwrap();
-        assert_eq!(update.data, [0, 0, 0, 255].repeat(513 * 7));
+        assert_eq!(update.data, pixels);
+    }
+
+    // oracle: mutant the bottom of a scrolling column lags behind the top despite enough room for both
+    #[test]
+    fn scrolling_a_narrow_column_updates_the_whole_column_in_one_batch() {
+        let (mut controller, mut client, mut rx) = connected_controller();
+        controller.window_orders(&[window(42, 0)]);
+        let gfx = controller.gfx.clone().unwrap();
+        let mut pixels = vec![0; 1200 * 686 * 4];
+        let mut paint = |pixels: &[u8]| {
+            let capture = Capture {
+                id: 42,
+                width: 1200,
+                height: 686,
+                bgra: pixels.to_vec(),
+            };
+            controller.finish_capture(Instant::now(), Ok(vec![capture]));
+            deliver_graphics(&mut client, &gfx, rx.try_recv().unwrap());
+            client.drain_window_updates()
+        };
+        // The initial image takes two writes at the server's normal frame budget.
+        let _ = paint(&pixels);
+        let _ = paint(&pixels);
+        for row in pixels.chunks_exact_mut(1200 * 4) {
+            row[64 * 4..65 * 4].copy_from_slice(&[1, 2, 3, 255]);
+        }
+        let updates = paint(&pixels);
+        let mut seen = [false; 686];
+        for update in updates {
+            let rect = update.region;
+            assert!(rect.left <= 64 && 64 < rect.right);
+            let stride = usize::from(rect.right - rect.left) * 4;
+            for (y, row) in update.data.chunks_exact(stride).enumerate() {
+                let start = usize::from(64 - rect.left) * 4;
+                assert_eq!(row[start..start + 4], [3, 2, 1, 255]);
+                seen[usize::from(rect.top) + y] = true;
+            }
+        }
+        assert!(seen.into_iter().all(|painted| painted));
     }
 
     // oracle: mutant a changing first strip starves the bottom rows or the other window
@@ -3051,7 +4335,7 @@ mod tests {
                     id,
                     width: 256,
                     height: 61,
-                    bgrx: vec![value; 256 * 61 * 4],
+                    bgra: vec![value; 256 * 61 * 4],
                 })
                 .collect();
             controller.finish_capture(Instant::now(), Ok(captures));
@@ -3118,7 +4402,7 @@ mod tests {
             id: 42,
             width: 1,
             height: 1,
-            bgrx: vec![1, 2, 3, 0],
+            bgra: vec![1, 2, 3, 0],
         };
         controller.finish_capture(Instant::now(), Ok(vec![capture()]));
         {
@@ -3173,7 +4457,7 @@ mod tests {
                     id,
                     width: 1,
                     height: 1,
-                    bgrx: vec![1, 2, u8::try_from(id).unwrap(), 0],
+                    bgra: vec![1, 2, u8::try_from(id).unwrap(), 128],
                 })
                 .collect();
             controller.finish_capture(Instant::now(), Ok(captures));
@@ -3183,8 +4467,8 @@ mod tests {
                 .into_iter()
                 .map(|update| (update.window_id, update.data))
                 .collect();
-            assert_eq!(pixels[&ids["42"]], [42, 2, 1, 255]);
-            assert_eq!(pixels[&ids["43"]], [43, 2, 1, 255]);
+            assert_eq!(pixels[&ids["42"]], [42, 2, 1, 128]);
+            assert_eq!(pixels[&ids["43"]], [43, 2, 1, 128]);
         }
     }
 

@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 use ironrdp_acceptor::RemoteAppCapabilities;
+use ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout;
 use ironrdp_egfx::pdu::{CapabilitiesAdvertisePdu, CapabilitySet};
 use ironrdp_egfx::server::GraphicsPipelineHandler;
 use ironrdp_pdu::rdp::capability_sets::{Rail, RailSupportLevel, WindowList, WindowSupportLevel};
@@ -25,6 +26,7 @@ use tracing::{info, warn};
 use crate::config::{self, Action, Config, HELP};
 use crate::controller::{ConnectionEnd, Controller, ControllerEvent, current_generation};
 use crate::desktop::Desktop;
+use crate::geometry::{Layout, MAX_DIMENSION, MAX_MONITORS};
 use crate::native::{self, Permissions};
 use crate::rail::RailFactory;
 
@@ -133,14 +135,20 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         info!(%bind, width, height, aliases = ?config.publications.keys().collect::<Vec<_>>(), "Serving RemoteApp");
         builder
             .with_input_handler(Input(tx.clone(), end.clone()))
-            .with_display_handler(Display { tx: tx.clone(), size })
+            .with_display_handler(Display {
+                tx: tx.clone(),
+                size,
+                end: end.clone(),
+            })
+            .with_honor_client_monitor_layout(true)
+            .with_honor_client_desktop_size(Some(DesktopSize {
+                width: MAX_DIMENSION,
+                height: MAX_DIMENSION,
+            }))
             .with_remote_app(Some(remote_app_capabilities()))
             .with_static_channel_factory(Box::new(RailFactory { controller: tx.clone() }))
             .with_gfx_factory(Some(Box::new(graphics)))
-            .with_connection_handler(Some(Box::new(Connections {
-                end,
-                layouts: config.client_keyboard_layout.then_some(tx),
-            })))
+            .with_connection_handler(Some(Box::new(Connections { end, tx })))
     };
     let builder = if config.clipboard_text || config.clipboard_rich || config.clipboard_files {
         let clipboard = crate::clipboard::Factory::new(&config);
@@ -216,12 +224,43 @@ impl RdpServerInputHandler for Input {
 struct Display {
     tx: mpsc::Sender<ControllerEvent>,
     size: DesktopSize,
+    end: watch::Sender<Option<ConnectionEnd>>,
 }
 
 #[async_trait::async_trait]
 impl RdpServerDisplay for Display {
     async fn size(&mut self) -> DesktopSize {
         self.size
+    }
+
+    async fn request_initial_size(&mut self, client_size: DesktopSize) -> DesktopSize {
+        // mstsc clips its reported work area to the negotiated desktop, even for individual windows.
+        if 200 <= client_size.width && 200 <= client_size.height {
+            self.size = DesktopSize {
+                width: client_size.width.min(MAX_DIMENSION),
+                height: client_size.height.min(MAX_DIMENSION),
+            };
+        }
+        self.size
+    }
+
+    async fn monitor_count(&mut self) -> u32 {
+        MAX_MONITORS
+    }
+
+    fn request_layout(&mut self, layout: DisplayControlMonitorLayout) {
+        let generation = current_generation();
+        if self
+            .tx
+            .try_send(ControllerEvent::Layout {
+                generation,
+                request: layout,
+            })
+            .is_err()
+        {
+            warn!("Controller missed a display change; disconnecting the client");
+            self.end.send_replace(Some(ConnectionEnd::LostRelease(generation)));
+        }
     }
 
     async fn updates(&mut self, ctx: DisplayContext) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
@@ -234,34 +273,47 @@ impl RdpServerDisplay for Display {
                 )),
             ));
         };
+        handle
+            .lock()
+            .expect("graphics pipeline lock poisoned")
+            .set_output_dimensions(self.size.width, self.size.height);
         let (pointer, updates) = watch::channel(None);
+        let (resize, sizes) = watch::channel(self.size);
         self.tx
             .send(ControllerEvent::Graphics {
                 generation: current_generation(),
                 handle,
+                resize,
                 pointer: (ctx.pointer_cache_size != 0).then_some(pointer),
                 deadline: tokio::time::Instant::now() + CHANNEL_STARTUP_TIMEOUT,
             })
             .await
             .map_err(|_| ServerError::reason("display", "controller stopped"))?;
-        Ok(Box::new(PointerUpdates(updates)))
+        Ok(Box::new(DisplayUpdates {
+            pointer: updates,
+            sizes,
+        }))
     }
 }
 
 /// RemoteApp windows arrive through graphics pipeline surfaces, never as desktop bitmaps.
-struct PointerUpdates(watch::Receiver<Option<ironrdp_server::RGBAPointer>>);
+struct DisplayUpdates {
+    pointer: watch::Receiver<Option<ironrdp_server::RGBAPointer>>,
+    sizes: watch::Receiver<DesktopSize>,
+}
 
 #[async_trait::async_trait]
-impl RdpServerDisplayUpdates for PointerUpdates {
+impl RdpServerDisplayUpdates for DisplayUpdates {
     async fn next_update(&mut self) -> ServerResult<Option<ironrdp_server::DisplayUpdate>> {
-        if self.0.changed().await.is_err() {
-            // A client without a pointer cache still receives RemoteApp surfaces.
-            return core::future::pending().await;
+        use ironrdp_server::DisplayUpdate;
+        tokio::select! {
+            Ok(()) = self.sizes.changed() => Ok(Some(DisplayUpdate::GraphicsResize(*self.sizes.borrow_and_update()))),
+            Ok(()) = self.pointer.changed() => Ok(Some(match self.pointer.borrow_and_update().clone() {
+                Some(shape) => DisplayUpdate::RGBAPointer(shape),
+                None => DisplayUpdate::DefaultPointer,
+            })),
+            else => core::future::pending().await,
         }
-        Ok(Some(match self.0.borrow_and_update().clone() {
-            Some(shape) => ironrdp_server::DisplayUpdate::RGBAPointer(shape),
-            None => ironrdp_server::DisplayUpdate::DefaultPointer,
-        }))
     }
 }
 
@@ -311,20 +363,31 @@ impl GraphicsPipelineHandler for GfxHandler {
 
 struct Connections {
     end: watch::Sender<Option<ConnectionEnd>>,
-    layouts: Option<mpsc::Sender<ControllerEvent>>,
+    tx: mpsc::Sender<ControllerEvent>,
 }
 
 impl ConnectionHandler for Connections {
     fn on_connection_info(&mut self, info: &ConnectionInfo) {
-        if let Some(tx) = &self.layouts
-            && tx
-                .try_send(ControllerEvent::KeyboardLayout {
-                    generation: current_generation(),
-                    klid: info.keyboard_layout,
-                })
-                .is_err()
+        info!(
+            size = ?info.client_desktop_size,
+            desktop_scale = ?info.desktop_scale_factor,
+            device_scale = ?info.device_scale_factor,
+            monitors = ?info.client_monitors,
+            attributes = ?info.client_monitors_ex,
+            "RemoteApp client display"
+        );
+        let generation = current_generation();
+        if self
+            .tx
+            .try_send(ControllerEvent::Client {
+                generation,
+                klid: info.keyboard_layout,
+                layout: Layout::initial(info),
+            })
+            .is_err()
         {
-            warn!("Controller missed the client keyboard layout; using physical keys");
+            warn!("Controller missed the client layout; disconnecting the client");
+            self.end.send_replace(Some(ConnectionEnd::LostRelease(generation)));
         }
     }
 
@@ -378,7 +441,10 @@ mod tests {
     #[test]
     fn enhanced_only_server_requires_both_client_info_flags() {
         let (tx, _rx) = watch::channel(None);
-        let mut handler = Connections { end: tx, layouts: None };
+        let mut handler = Connections {
+            end: tx,
+            tx: mpsc::channel(1).0,
+        };
         assert!(handler.on_client_info(ClientInfoFlags::RAIL).is_err());
         assert!(handler.on_client_info(ClientInfoFlags::HIDEF_RAIL_SUPPORTED).is_err());
         handler
@@ -390,7 +456,10 @@ mod tests {
     #[test]
     fn client_area_orders_require_extended_window_support() {
         let (tx, _rx) = watch::channel(None);
-        let mut handler = Connections { end: tx, layouts: None };
+        let mut handler = Connections {
+            end: tx,
+            tx: mpsc::channel(1).0,
+        };
         let mut caps = remote_app_capabilities();
         caps.window_list.support_level = WindowSupportLevel::Supported;
         assert!(handler.on_remote_app_capabilities(Some(&caps)).is_err());

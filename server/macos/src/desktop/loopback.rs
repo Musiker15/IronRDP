@@ -65,7 +65,7 @@ impl Screen {
             id: 1,
             width: width.into(),
             height: height.into(),
-            bgrx: color.repeat(usize::from(width) * usize::from(height)),
+            bgra: color.repeat(usize::from(width) * usize::from(height)),
         }
     }
 }

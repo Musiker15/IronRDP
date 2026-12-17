@@ -42,7 +42,7 @@ impl KeyboardLayout {
             0x040C => "French-PC",
             0x080C | 0x0813 => "Belgian",
             0x0C0C => "Canadian-CSA",
-            0x0407 => "German",
+            0x0407 => "German-DIN-2137",
             0x0807 => "SwissGerman",
             0x040A => "Spanish-ISO",
             0x0410 => "Italian",
@@ -62,7 +62,10 @@ impl KeyboardLayout {
         // HIToolbox forbids concurrent TIS calls, including in parallel tests.
         static TIS: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _guard = TIS.lock().expect("input source lock poisoned");
-        let data = source_data(name).or_else(|| source_data(name.strip_suffix("-PC")?))?;
+        let data = source_data(name).or_else(|| {
+            let fallback = name.strip_suffix("-PC").or_else(|| name.strip_suffix("-DIN-2137"))?;
+            source_data(fallback)
+        })?;
         Some(Self {
             data,
             // SAFETY: LMGetKbdType reads the local keyboard type and takes no arguments.

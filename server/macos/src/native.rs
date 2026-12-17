@@ -8,7 +8,6 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 use core::time::Duration;
 use std::process::Command;
-use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 use anyhow::{Context as _, anyhow, bail, ensure};
@@ -28,11 +27,11 @@ use objc2_core_graphics::{
     kCGWindowOwnerPID,
 };
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString, ns_string};
-use objc2_screen_capture_kit::{
-    SCContentFilter, SCScreenshotManager, SCShareableContent, SCStreamConfiguration, SCWindow,
-};
+use objc2_screen_capture_kit::{SCContentFilter, SCScreenshotManager, SCShareableContent, SCStreamConfiguration};
 use tokio::sync::mpsc;
 
+#[path = "native_menu.rs"]
+pub(crate) mod menu;
 #[path = "native_stream.rs"]
 mod stream;
 pub(crate) use stream::WindowStream;
@@ -103,6 +102,13 @@ pub(crate) struct Bounds {
 }
 
 impl Bounds {
+    fn contains(self, other: Self) -> bool {
+        self.x <= other.x
+            && self.y <= other.y
+            && other.x.saturating_add_unsigned(other.width) <= self.x.saturating_add_unsigned(self.width)
+            && other.y.saturating_add_unsigned(other.height) <= self.y.saturating_add_unsigned(self.height)
+    }
+
     pub(crate) fn fit_inside(self, area: Self) -> Self {
         let width = self.width.min(area.width);
         let height = self.height.min(area.height);
@@ -133,8 +139,30 @@ pub(crate) struct NativeWindow {
 }
 
 impl NativeWindow {
+    pub(crate) fn is_menu(&self) -> bool {
+        self.layer == i64::from(objc2_core_graphics::kCGPopUpMenuWindowLevel)
+    }
+
     pub(crate) fn is_popup(&self) -> bool {
         self.layer != 0 || self.owner.is_some()
+    }
+
+    pub(crate) fn is_title_bar_inset(&self, windows: &[Self]) -> bool {
+        self.layer == 0
+            && !self.minimized
+            && windows.iter().any(|parent| {
+                let dx = self.bounds.x.saturating_sub(parent.bounds.x);
+                let dy = self.bounds.y.saturating_sub(parent.bounds.y);
+                parent.pid == self.pid
+                    && parent.layer == 0
+                    && !parent.minimized
+                    && self.bounds.height < parent.bounds.height
+                    && self.bounds.width < parent.bounds.width
+                    && parent.bounds.contains(self.bounds)
+                    && 0 < dx.min(dy)
+                    && dx.abs_diff(dy) <= 1
+                    && dx.max(dy).unsigned_abs() < self.bounds.height
+            })
     }
 }
 
@@ -277,21 +305,56 @@ pub(crate) fn reconcile_windows(pid: i32, windows: &mut Vec<NativeWindow>) -> an
         "AXUIElementSetMessagingTimeout",
     )?;
 
-    if windows.iter().any(|window| window.pid == pid && window.minimized) {
+    let nested = windows.iter().any(|w| {
+        w.pid == pid
+            && w.layer == 0
+            && !w.minimized
+            && windows.iter().any(|other| {
+                other.pid == pid
+                    && other.id != w.id
+                    && other.layer == 0
+                    && !other.minimized
+                    && other.bounds.contains(w.bounds)
+            })
+    });
+    if nested || windows.iter().any(|window| window.pid == pid && window.minimized) {
         let elements = ax_attribute(&app, "AXWindows")?;
         // SAFETY: AXWindows is a CFArray of AXUIElement.
         let elements: &CFArray<AXUIElement> = unsafe { &*(core::ptr::from_ref::<CFType>(&elements).cast()) };
-        let ax_windows = elements
-            .iter()
-            .map(|element| AxWindow::read(&element))
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        let closed: Vec<_> = windows
-            .iter()
-            .filter(|window| window.pid == pid && window.minimized)
-            .filter(|window| !ax_windows.iter().any(|ax| ax.matches(window, windows)))
-            .map(|window| window.id)
-            .collect();
-        windows.retain(|window| !closed.contains(&window.id));
+        if nested {
+            for element in elements.iter() {
+                if ax_string(&element, "AXSubrole").as_deref() != Some("AXDialog") {
+                    continue;
+                }
+                let Ok(children) = ax_attribute(&element, "AXChildren") else {
+                    continue;
+                };
+                // SAFETY: AXChildren is a CFArray of AXUIElement.
+                let children: &CFArray<AXUIElement> = unsafe { &*(core::ptr::from_ref::<CFType>(&children).cast()) };
+                if children.len() == 1
+                    && children
+                        .iter()
+                        .any(|child| ax_string(&child, "AXTitle").as_deref() == Some("WindowSharingSessionButton"))
+                {
+                    let title = ax_string(&element, "AXTitle");
+                    remove_sharing_controls(windows, pid, ax_bounds(&element)?, title.as_deref());
+                    break;
+                }
+            }
+        }
+        if windows.iter().any(|window| window.pid == pid && window.minimized) {
+            let ax_windows = elements
+                .iter()
+                .map(|element| AxWindow::read(&element))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            let closed: Vec<_> = windows
+                .iter()
+                .filter(|window| window.pid == pid && window.minimized)
+                .filter(|window| !ax_windows.iter().any(|ax| ax.matches(window, windows)))
+                .map(|window| window.id)
+                .collect();
+            windows.retain(|window| !closed.contains(&window.id));
+        }
     }
 
     // Panels and menus belong with the application's main document, not the first window in the list.
@@ -334,11 +397,28 @@ pub(crate) fn reconcile_windows(pid: i32, windows: &mut Vec<NativeWindow>) -> an
         windows[child].owner = Some(windows[owner].id);
         child = owner;
     }
-    // CoreGraphics can list a document before its key modal panel.
-    if is_active(pid) {
+    // CoreGraphics can list a document before its key sheet, but a focused document never covers its menu.
+    if windows[index].owner.is_some() && is_active(pid) {
         windows[..=index].rotate_right(1);
     }
     Ok(())
+}
+
+fn remove_sharing_controls(windows: &mut Vec<NativeWindow>, pid: i32, indicator: Bounds, title: Option<&str>) {
+    // AX can report every sharing button at the focused document, even while CG tracks a drag.
+    // WindowServer rounds the inset and size independently during the closing animation.
+    let controls: Vec<_> = windows
+        .iter()
+        .filter(|w| {
+            w.pid == pid
+                && w.title.as_deref() == title
+                && w.bounds.width.abs_diff(indicator.width) <= 1
+                && w.bounds.height.abs_diff(indicator.height) <= 1
+                && w.is_title_bar_inset(windows)
+        })
+        .map(|w| w.id)
+        .collect();
+    windows.retain(|w| !controls.contains(&w.id));
 }
 
 fn unique_window(
@@ -513,11 +593,16 @@ fn bottom_up_bgra(image: &CGImage, width: u16, height: u16) -> Option<Vec<u8>> {
     Some(pixels)
 }
 
-pub(crate) fn pointer_shape(pid: i32, x: u16, y: u16) -> Option<ironrdp_server::RGBAPointer> {
+pub(crate) fn pointer_shape(
+    window: &NativeWindow,
+    x: u16,
+    y: u16,
+    percent: u32,
+) -> Option<ironrdp_server::RGBAPointer> {
     let event = CGEvent::new(None)?;
     let location = CGEvent::location(Some(&event));
     if (round_i32(location.x), round_i32(location.y)) != (i32::from(x), i32::from(y))
-        || check_pointer_target(pid, x, y).is_err()
+        || confirm_target(window, x, y, false).is_err()
     {
         return None;
     }
@@ -532,15 +617,15 @@ pub(crate) fn pointer_shape(pid: i32, x: u16, y: u16) -> Option<ironrdp_server::
     let image = cursor.image();
     // SAFETY: AppKit accepts a null destination rectangle and no context or hints.
     let bitmap = unsafe { image.CGImageForProposedRect_context_hints(core::ptr::null_mut(), None, None) }?;
-    render_cursor(&bitmap, image.size(), cursor.hotSpot())
+    render_cursor(&bitmap, image.size(), cursor.hotSpot(), percent)
 }
 
-fn render_cursor(image: &CGImage, size: CGSize, hotspot: CGPoint) -> Option<ironrdp_server::RGBAPointer> {
+fn render_cursor(image: &CGImage, size: CGSize, hotspot: CGPoint, percent: u32) -> Option<ironrdp_server::RGBAPointer> {
     if !(0.0 < size.width && 0.0 < size.height && size.width.is_finite() && size.height.is_finite()) {
         return None;
     }
     // DisplayContext exposes cache capacity but not the negotiated large-pointer flags.
-    let scale = (32.0 / size.width.max(size.height)).min(1.0);
+    let scale = (32.0 / size.width.max(size.height)).min(f64::from(percent) / 100.0);
     let width = clamp_u16(size.width * scale);
     let height = clamp_u16(size.height * scale);
     Some(ironrdp_server::RGBAPointer {
@@ -591,8 +676,48 @@ pub(crate) fn is_active(pid: i32) -> bool {
     running_application(pid).is_some_and(|app| app.isActive())
 }
 
-/// Checks the actual desktop, including windows excluded from the RemoteApp capture.
-pub(crate) fn check_pointer_target(pid: i32, x: u16, y: u16) -> anyhow::Result<()> {
+/// AX excludes foreign processes; the front-to-back window list distinguishes documents in the same process.
+pub(crate) fn confirm_target(window: &NativeWindow, x: u16, y: u16, raise: bool) -> anyhow::Result<()> {
+    for retry in [false, true] {
+        check_pointer_process(window.pid, x, y)?;
+        let mut snapshot = list_windows(&[window.pid])?;
+        reconcile_windows(window.pid, &mut snapshot)?;
+        let current = snapshot
+            .iter()
+            .find(|w| w.id == window.id && !w.minimized && w.bounds == window.bounds)
+            .context("window moved or closed before input")?;
+        let front = snapshot
+            .iter()
+            .find(|w| {
+                let b = w.bounds;
+                let (x, y) = (i32::from(x), i32::from(y));
+                !w.minimized
+                    && b.x <= x
+                    && x < b.x.saturating_add_unsigned(b.width)
+                    && b.y <= y
+                    && y < b.y.saturating_add_unsigned(b.height)
+            })
+            .context("no window at pointer")?;
+        if front.id == current.id && (!raise || is_active(window.pid)) {
+            return Ok(());
+        }
+        ensure!(
+            raise && !retry && !window.is_popup(),
+            "another window is above the target"
+        );
+        ensure!(
+            !snapshot.iter().any(|w| !w.minimized && w.owner == Some(window.id)),
+            "target has an open sheet or menu"
+        );
+        ensure!(
+            window_action_once(&snapshot, window, WindowAction::Raise)?.is_some(),
+            "cannot identify window to raise"
+        );
+    }
+    bail!("target not confirmed after activation")
+}
+
+fn check_pointer_process(pid: i32, x: u16, y: u16) -> anyhow::Result<()> {
     // SAFETY: Creating the system-wide element has no preconditions.
     let system = unsafe { AXUIElement::new_system_wide() };
     let mut hit = core::ptr::null();
@@ -639,7 +764,21 @@ pub(crate) async fn window_action(window: &NativeWindow, action: WindowAction) -
             .iter()
             .find(|current| current.id == window_id)
             .context("window closed before the action could be applied")?;
-        if window_action_once(&snapshot, current, action)? {
+        if let Some(accepted) = window_action_once(&snapshot, current, action)? {
+            // WindowServer can still report the intermediate drag size after AXSize has succeeded.
+            // Never repeat the action while waiting for its asynchronous commit.
+            if accepted != current.bounds {
+                let deadline = Instant::now() + WINDOW_ACTION_MATCH_INTERVAL;
+                while Instant::now() < deadline {
+                    if !list_windows(&[window.pid])?
+                        .iter()
+                        .any(|w| w.id == window_id && w.bounds == current.bounds)
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(4)).await;
+                }
+            }
             return Ok(current.bounds);
         }
         if Instant::now() >= deadline {
@@ -663,17 +802,31 @@ pub(crate) fn fit_window(window: &NativeWindow, area: Bounds) -> anyhow::Result<
         return Ok(());
     };
     ensure!(
-        window_action_once(&snapshot, current, WindowAction::Move(bounds))?,
+        window_action_once(&snapshot, current, WindowAction::Move(bounds))?.is_some(),
         "no matching Accessibility window"
     );
     Ok(())
 }
 
-fn window_action_once(snapshot: &[NativeWindow], window: &NativeWindow, action: WindowAction) -> anyhow::Result<bool> {
+fn window_action_once(
+    snapshot: &[NativeWindow],
+    window: &NativeWindow,
+    action: WindowAction,
+) -> anyhow::Result<Option<Bounds>> {
     ensure!(
         Permissions::query().accessibility,
         "Accessibility permission is not granted"
     );
+    // AppKit menus and inline suggestions can be absent from AXWindows even while frontmost.
+    let already_frontmost = action == WindowAction::Raise
+        && snapshot
+            .iter()
+            .find(|w| !w.minimized)
+            .is_some_and(|w| w.id == window.id)
+        && is_active(window.pid);
+    if already_frontmost && window.layer != 0 {
+        return Ok(Some(window.bounds));
+    }
     // SAFETY: creating an application element has no preconditions.
     let app = unsafe { AXUIElement::new_application(window.pid) };
     if action == WindowAction::Raise {
@@ -689,7 +842,7 @@ fn window_action_once(snapshot: &[NativeWindow], window: &NativeWindow, action: 
         && let Some(index) = unique_window(snapshot, window.pid, ax_bounds(sheet)?, || ax_string(sheet, "AXTitle"))
         && snapshot[index].id == window.id
     {
-        return Ok(true);
+        return Ok(Some(window.bounds));
     }
     let windows = ax_attribute(&app, "AXWindows").context("read AXWindows")?;
     // SAFETY: AXWindows is a CFArray of AXUIElement.
@@ -715,7 +868,10 @@ fn window_action_once(snapshot: &[NativeWindow], window: &NativeWindow, action: 
     }
     let element = match matches.as_slice() {
         [element] => element,
-        [] => return Ok(false),
+        // UNTESTED: Check typing through a TextEdit suggestion in mstsc.
+        // Waiting for an AX window for the suggestion stalls input until the action times out.
+        [] if already_frontmost && window.title.is_none() => return Ok(Some(window.bounds)),
+        [] => return Ok(None),
         _ => bail!("{} Accessibility windows match window {}", matches.len(), window.id),
     };
 
@@ -757,7 +913,10 @@ fn window_action_once(snapshot: &[NativeWindow], window: &NativeWindow, action: 
         WindowAction::Restore => ax_set_bool(element, "AXMinimized", false),
         WindowAction::Close => ax_press_button(element, "AXCloseButton"),
     }?;
-    Ok(true)
+    if matches!(action, WindowAction::Move(_) | WindowAction::Maximize) {
+        return ax_bounds(element).map(Some);
+    }
+    Ok(Some(window.bounds))
 }
 
 fn limit_activation_wait(element: &AXUIElement) -> anyhow::Result<()> {
@@ -998,44 +1157,22 @@ pub(crate) fn post_input(
     Ok(())
 }
 
-/// Captured pixels as B, G, R, X bytes per pixel with no row padding.
+/// Packed BGRA pixels, with opacity for window captures and an unused fourth byte for the desktop.
 pub(crate) struct Capture {
     pub(crate) id: u32,
     pub(crate) width: u32,
     pub(crate) height: u32,
-    pub(crate) bgrx: Vec<u8>,
+    pub(crate) bgra: Vec<u8>,
 }
 
 enum CaptureEvent {
-    Selected(usize),
+    Selected,
     Image(Option<Capture>),
     Failed(anyhow::Error),
 }
 
-enum Source {
-    Windows(Vec<(u32, i32, Bounds)>, Weak<WindowStream>),
-    Desktop {
-        id: u32,
-        width: u16,
-        height: u16,
-        show_cursor: bool,
-    },
-}
-
 pub(crate) async fn capture_desktop(id: u32, width: u16, height: u16, show_cursor: bool) -> anyhow::Result<Capture> {
-    let mut images = capture_batch(
-        || {
-            start_capture(Source::Desktop {
-                id,
-                width,
-                height,
-                show_cursor,
-            })
-        },
-        CAPTURE_TIMEOUT,
-    )
-    .await?;
-    let image = images.pop().context("desktop image unavailable")?;
+    let image = screenshot(|| start_screenshot(id, width, height, show_cursor), CAPTURE_TIMEOUT).await?;
     ensure!(
         (image.width, image.height) == (u32::from(width), u32::from(height)),
         "desktop image dimensions changed"
@@ -1043,52 +1180,13 @@ pub(crate) async fn capture_desktop(id: u32, width: u16, height: u16, show_curso
     Ok(image)
 }
 
-/// Captures each window in `targets` at its size in points.
-///
-/// Fails as a whole when Screen Recording permission is missing; individual windows that disappear are omitted.
-pub(crate) async fn capture_windows(
-    mut targets: Vec<(u32, i32, Bounds)>,
-    stream: Weak<WindowStream>,
-) -> anyhow::Result<Vec<Capture>> {
-    let deadline = tokio::time::Instant::now() + CAPTURE_TIMEOUT;
-    let live = stream.upgrade().and_then(|stream| {
-        let index = targets.iter().position(|&target| stream.matches(target))?;
-        stream.has_sample().then(|| targets.remove(index))
-    });
-    let mut images = if targets.is_empty() {
-        Vec::new()
-    } else {
-        capture_batch(
-            || start_capture(Source::Windows(targets.clone(), Weak::clone(&stream))),
-            CAPTURE_TIMEOUT,
-        )
-        .await?
-    };
-    // A newer frame may have arrived while the other windows were taking screenshots.
-    if let Some(target) = live {
-        if is_active(target.1)
-            && let Some(image) = stream.upgrade().and_then(|stream| stream.take())
-        {
-            tracing::trace!(id = image.id, "Using live window frame");
-            images.push(image);
-        } else {
-            let fallback = capture_batch(
-                || start_capture(Source::Windows(vec![target], Weak::clone(&stream))),
-                deadline.saturating_duration_since(tokio::time::Instant::now()),
-            )
-            .await?;
-            images.extend(fallback);
-        }
-    }
-    ensure!(
-        console_active() && CGPreflightScreenCaptureAccess(),
-        "active console and Screen Recording permission required"
-    );
-    Ok(images)
-}
-
-fn start_capture(source: Source) -> mpsc::UnboundedReceiver<CaptureEvent> {
-    // INVARIANT: One discovery result and at most one callback per target can enter this queue.
+fn start_screenshot(
+    display_id: u32,
+    width: u16,
+    height: u16,
+    show_cursor: bool,
+) -> mpsc::UnboundedReceiver<CaptureEvent> {
+    // INVARIANT: One discovery result and at most one image can enter this queue.
     // The receiver owns completed pixels so a stalled callback cannot retain them after timeout.
     let (tx, rx) = mpsc::unbounded_channel();
     if !console_active() || !CGPreflightScreenCaptureAccess() {
@@ -1097,7 +1195,6 @@ fn start_capture(source: Source) -> mpsc::UnboundedReceiver<CaptureEvent> {
         )));
         return rx;
     }
-    let windows_only = matches!(source, Source::Windows(..));
     let handler = RcBlock::new(
         move |content: *mut SCShareableContent, error: *mut objc2_foundation::NSError| {
             if tx.is_closed() {
@@ -1113,10 +1210,6 @@ fn start_capture(source: Source) -> mpsc::UnboundedReceiver<CaptureEvent> {
                 )));
                 return;
             };
-            let display_id = match &source {
-                Source::Windows(..) => CGMainDisplayID(),
-                Source::Desktop { id, .. } => *id,
-            };
             // SAFETY: These are valid display objects from the shareable content.
             let Some(display) = (unsafe { content.displays() })
                 .iter()
@@ -1125,101 +1218,21 @@ fn start_capture(source: Source) -> mpsc::UnboundedReceiver<CaptureEvent> {
                 let _ = tx.send(CaptureEvent::Failed(anyhow!("main display unavailable for capture")));
                 return;
             };
-            let (targets, stream) = match &source {
-                Source::Desktop {
-                    width,
-                    height,
-                    show_cursor,
-                    ..
-                } => {
-                    if tx.send(CaptureEvent::Selected(1)).is_err() {
-                        return;
-                    }
-                    // SAFETY: The display comes from this snapshot, and the exclusion list is empty.
-                    let filter = unsafe {
-                        SCContentFilter::initWithDisplay_excludingWindows(
-                            SCContentFilter::alloc(),
-                            &display,
-                            &NSArray::new(),
-                        )
-                    };
-                    let config = stream_config(usize::from(*width), usize::from(*height), *show_cursor);
-                    request_image(&tx, display_id, &filter, &config, Weak::new());
-                    return;
-                }
-                Source::Windows(targets, stream) => (targets, stream),
-            };
-            // SAFETY: `content` is a valid shareable-content object for the duration of the handler.
-            let windows = unsafe { content.windows() };
-            let selected: Vec<(Retained<SCWindow>, i32, Bounds)> = targets
-                .iter()
-                .filter_map(|&(id, pid, bounds)| {
-                    windows
-                        .iter()
-                        // SAFETY: The window comes from this shareable-content snapshot.
-                        .find(|window| unsafe { window.windowID() } == id)
-                        // A window number can change hands since CoreGraphics enumerated it.
-                        .filter(|window| {
-                            // SAFETY: The window is retained while querying its owner.
-                            let owner = unsafe { window.owningApplication() };
-                            // SAFETY: The returned owner is retained for this call.
-                            owner.is_some_and(|app| unsafe { app.processID() } == pid)
-                        })
-                        .map(|window| (window, pid, bounds))
-                })
-                .collect();
-            if tx.send(CaptureEvent::Selected(selected.len())).is_err() || selected.is_empty() {
+            if tx.send(CaptureEvent::Selected).is_err() {
                 return;
             }
-            for (window, pid, bounds) in selected {
-                if tx.is_closed() {
-                    return;
-                }
-                // SAFETY: `window` is a valid SCWindow from the shareable content.
-                let id = unsafe { window.windowID() };
-                // SAFETY: as above.
-                let frame = unsafe { window.frame() };
-                // UNTESTED: Exclude other windows and children to keep their pixels out of this window's surface.
-                // Recheck sheets, menus, unrelated occluders, and clipped bounds on a logged-in desktop after changes.
-                // SAFETY: the display and window come from the same shareable-content snapshot.
-                let filter = unsafe {
-                    SCContentFilter::initWithDisplay_includingWindows(
-                        SCContentFilter::alloc(),
-                        &display,
-                        &NSArray::from_slice(&[window.as_ref()]),
-                    )
-                };
-                let config = stream_config(
-                    usize::try_from(bounds.width).unwrap_or(usize::MAX),
-                    usize::try_from(bounds.height).unwrap_or(usize::MAX),
-                    false,
-                );
-                // SAFETY: The stream configuration is newly allocated.
-                unsafe { config.setIgnoreShadowsDisplay(true) };
-                // SAFETY: as above.
-                unsafe { config.setIncludeChildWindows(false) };
-                // SAFETY: the frame is in the main display's logical coordinate system.
-                unsafe { config.setSourceRect(frame) };
-                let live = stream.upgrade().filter(|live| live.matches((id, pid, bounds)));
-                if let Some(live) = &live
-                    && round_i32(frame.origin.x) == bounds.x
-                    && round_i32(frame.origin.y) == bounds.y
-                    && round_u32(frame.size.width) == bounds.width
-                    && round_u32(frame.size.height) == bounds.height
-                {
-                    live.start(&filter, &config);
-                }
-                let live = live.as_ref().map(Arc::downgrade).unwrap_or_default();
-                request_image(&tx, id, &filter, &config, live);
-            }
+            // SAFETY: The display comes from this snapshot, and the exclusion list is empty.
+            let filter = unsafe {
+                SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &NSArray::new())
+            };
+            let config = stream_config(usize::from(width), usize::from(height), show_cursor);
+            request_image(&tx, display_id, &filter, &config);
         },
     );
     // SAFETY: the handler is valid for the call and copied by the framework.
     unsafe {
         SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
-            windows_only,
-            true,
-            &handler,
+            false, true, &handler,
         )
     };
 
@@ -1243,14 +1256,10 @@ fn request_image(
     id: u32,
     filter: &SCContentFilter,
     config: &SCStreamConfiguration,
-    stream: Weak<WindowStream>,
 ) {
     let tx = tx.clone();
     let on_image = RcBlock::new(move |image: *mut CGImage, error: *mut objc2_foundation::NSError| {
         if !tx.is_closed() {
-            if let Some(stream) = stream.upgrade() {
-                stream.snapshot();
-            }
             // SAFETY: A non-null image is valid for the duration of the callback.
             let capture = unsafe { image.as_ref() }.and_then(|image| image_to_bgrx(id, image));
             if capture.is_none() {
@@ -1267,47 +1276,41 @@ fn request_image(
     }
 }
 
-async fn capture_batch(
+async fn screenshot(
     mut start: impl FnMut() -> mpsc::UnboundedReceiver<CaptureEvent>,
     timeout: Duration,
-) -> anyhow::Result<Vec<Capture>> {
+) -> anyhow::Result<Capture> {
     let deadline = tokio::time::Instant::now() + timeout;
     let mut rx = start();
     let mut retried = false;
-    let mut captures = Vec::new();
-    let mut remaining = None;
-    while remaining != Some(0) {
-        let Some(event) = tokio::time::timeout_at(deadline, rx.recv())
-            .await
-            .with_context(|| match remaining {
-                None => "capture timed out during shareable-content discovery".to_owned(),
-                Some(count) => format!("capture timed out waiting for image callbacks (pending: {count})"),
-            })?
+    let mut selected = false;
+    loop {
+        let Some(event) = tokio::time::timeout_at(deadline, rx.recv()).await.with_context(|| {
+            if selected {
+                "capture timed out waiting for desktop image"
+            } else {
+                "capture timed out during shareable-content discovery"
+            }
+        })?
         else {
             // ScreenCaptureKit released the completion blocks without calling them.
-            // Retry a fresh snapshot once within the original deadline, never a partial batch.
-            ensure!(!retried, "capture abandoned twice (pending: {remaining:?})");
+            ensure!(!retried, "capture abandoned twice");
             ensure!(
                 tokio::time::Instant::now() < deadline,
                 "capture deadline expired before retry"
             );
-            tracing::warn!(?remaining, "Capture callbacks abandoned; retrying discovery");
+            tracing::warn!(selected, "Capture callbacks abandoned; retrying discovery");
             retried = true;
-            captures.clear();
-            remaining = None;
+            selected = false;
             rx = start();
             continue;
         };
         match event {
             CaptureEvent::Failed(error) => return Err(error),
-            CaptureEvent::Selected(count) => remaining = Some(count),
-            CaptureEvent::Image(image) => {
-                captures.extend(image);
-                *remaining.as_mut().context("image arrived before window discovery")? -= 1;
-            }
+            CaptureEvent::Selected => selected = true,
+            CaptureEvent::Image(image) => return image.context("desktop image unavailable"),
         }
     }
-    Ok(captures)
 }
 
 fn image_to_bgrx(id: u32, image: &CGImage) -> Option<Capture> {
@@ -1335,7 +1338,7 @@ fn image_to_bgrx(id: u32, image: &CGImage) -> Option<Capture> {
         id,
         width: u32::try_from(width).ok()?,
         height: u32::try_from(height).ok()?,
-        bgrx: bytes,
+        bgra: bytes,
     })
 }
 
@@ -1370,24 +1373,23 @@ mod tests {
         assert!(!owns_console(&NSDictionary::new(), 501));
     }
 
-    // oracle: mutant a missing callback ends the session or mixes stale pixels into the next batch
+    // oracle: mutant an abandoned image callback ends the desktop session instead of retrying discovery
     #[tokio::test]
-    async fn abandoned_capture_restarts_once_without_partial_pixels() {
+    async fn abandoned_desktop_capture_restarts_once() {
         let mut attempts = 0;
-        let captures = capture_batch(
+        let capture = screenshot(
             || {
                 attempts += 1;
                 let (tx, rx) = mpsc::unbounded_channel();
-                tx.send(CaptureEvent::Selected(2)).unwrap();
-                tx.send(CaptureEvent::Image(Some(Capture {
-                    id: attempts,
-                    width: 1,
-                    height: 1,
-                    bgrx: vec![0; 4],
-                })))
-                .unwrap();
+                tx.send(CaptureEvent::Selected).unwrap();
                 if attempts == 2 {
-                    tx.send(CaptureEvent::Image(None)).unwrap();
+                    tx.send(CaptureEvent::Image(Some(Capture {
+                        id: attempts,
+                        width: 1,
+                        height: 1,
+                        bgra: vec![0; 4],
+                    })))
+                    .unwrap();
                 }
                 rx
             },
@@ -1395,14 +1397,14 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(captures.iter().map(|image| image.id).collect::<Vec<_>>(), [2]);
+        assert_eq!(capture.id, 2);
     }
 
     // oracle: mutant repeated abandonment spins until the capture deadline
     #[tokio::test]
     async fn repeated_abandonment_stops_after_one_retry() {
         let mut attempts = 0;
-        let result = capture_batch(
+        let result = screenshot(
             || {
                 attempts += 1;
                 assert!(attempts <= 2);
@@ -1415,24 +1417,16 @@ mod tests {
         assert_eq!(attempts, 2);
     }
 
-    // oracle: mutant a stalled callback retains a partial batch and accepts late images after timeout
+    // oracle: mutant a stalled callback accepts late images after timeout
     #[tokio::test]
-    async fn stalled_batch_discards_pixels_and_rejects_late_callbacks() {
+    async fn stalled_desktop_capture_rejects_late_callbacks() {
         let (tx, rx) = mpsc::unbounded_channel();
-        tx.send(CaptureEvent::Selected(3)).unwrap();
-        tx.send(CaptureEvent::Image(Some(Capture {
-            id: 1,
-            width: 1,
-            height: 1,
-            bgrx: vec![0; 4],
-        })))
-        .unwrap();
-        tx.send(CaptureEvent::Image(None)).unwrap();
+        tx.send(CaptureEvent::Selected).unwrap();
         let mut receiver = Some(rx);
-        let Err(error) = capture_batch(|| receiver.take().unwrap(), Duration::ZERO).await else {
-            panic!("a partial batch was returned");
+        let Err(error) = screenshot(|| receiver.take().unwrap(), Duration::ZERO).await else {
+            panic!("a stalled capture succeeded");
         };
-        assert!(error.to_string().contains("pending: 1"));
+        assert!(error.to_string().contains("waiting for desktop image"));
         assert!(tx.send(CaptureEvent::Image(None)).is_err());
     }
 
@@ -1549,11 +1543,84 @@ mod tests {
     // oracle: spec MS-RDPBCGR §2.2.9.1.1.4.4 and §2.2.9.1.1.4.5, bottom-up pixels and top-left hotspot
     #[test]
     fn cursor_preserves_color_and_scales_the_hotspot_with_the_image() {
-        let shape = render_cursor(&red_corner(), CGSize::new(64.0, 32.0), CGPoint::new(12.0, 8.0)).unwrap();
+        let shape = render_cursor(&red_corner(), CGSize::new(64.0, 32.0), CGPoint::new(12.0, 8.0), 100).unwrap();
         assert_eq!((shape.width, shape.height), (32, 16));
         assert_eq!((shape.hot_x, shape.hot_y), (6, 4));
         assert_eq!(&shape.data[..4], &[0, 0, 255, 255]);
         assert_eq!(&shape.data[15 * 32 * 4..][..4], &[0; 4]);
+    }
+
+    // oracle: reference TextEdit reports all sharing controls at the focused document's AX position.
+    #[test]
+    fn sharing_controls_follow_each_document_without_hiding_a_same_size_panel() {
+        let doc = NativeWindow {
+            id: 5213,
+            pid: 4267,
+            owner: None,
+            layer: 0,
+            bounds: Bounds {
+                x: 81,
+                y: 107,
+                width: 620,
+                height: 430,
+            },
+            minimized: false,
+            title: Some("Alpha".into()),
+        };
+        let other = NativeWindow {
+            id: 5215,
+            bounds: Bounds {
+                x: 75,
+                y: 80,
+                ..doc.bounds
+            },
+            title: Some("Beta".into()),
+            ..doc
+        };
+        let indicator = NativeWindow {
+            id: 5379,
+            bounds: Bounds {
+                x: 87,
+                y: 113,
+                width: 66,
+                height: 20,
+            },
+            title: Some("Window".into()),
+            ..doc
+        };
+        let second = NativeWindow {
+            id: 5372,
+            bounds: Bounds {
+                x: 81,
+                y: 86,
+                ..indicator.bounds
+            },
+            ..indicator.clone()
+        };
+        let panel = NativeWindow {
+            id: 5400,
+            title: Some("Find".into()),
+            ..indicator
+        };
+        // oracle: reference TextEdit's closing animation reported a 66x21 control inset by (6, 5).
+        let closing = NativeWindow {
+            id: 5635,
+            bounds: Bounds {
+                x: 87,
+                y: 112,
+                width: 66,
+                height: 21,
+            },
+            ..indicator.clone()
+        };
+        let mut snapshot = vec![indicator.clone(), doc, second, other, panel, closing];
+        remove_sharing_controls(
+            &mut snapshot,
+            indicator.pid,
+            indicator.bounds,
+            indicator.title.as_deref(),
+        );
+        assert_eq!(snapshot.iter().map(|w| w.id).collect::<Vec<_>>(), [5213, 5215, 5400]);
     }
 
     // oracle: reference AppKit sheet 2089 on document 1324, coincident with document 1378

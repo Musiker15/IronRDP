@@ -9,6 +9,8 @@ mod controller;
 #[cfg(target_os = "macos")]
 mod desktop;
 #[cfg(target_os = "macos")]
+mod geometry;
+#[cfg(target_os = "macos")]
 mod keymap;
 #[cfg(target_os = "macos")]
 mod native;

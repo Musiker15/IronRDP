@@ -323,7 +323,7 @@ impl RdpServerDisplayUpdates for Updates {
             height: NonZeroU16::new(height).expect("positive main display height"),
             format: PixelFormat::BgrX32,
             stride: NonZeroUsize::new(usize::from(width) * 4).expect("positive row length"),
-            data: image.bgrx.into(),
+            data: image.bgra.into(),
         })))
     }
 }

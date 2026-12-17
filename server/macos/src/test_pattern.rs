@@ -115,7 +115,7 @@ impl TestPattern {
         let (width, height) = (self.bounds.width, self.bounds.height);
         let background = PALETTE[usize::try_from(self.key_presses).unwrap_or(0) % PALETTE.len()];
         let pixels = usize::try_from(u64::from(width) * u64::from(height)).unwrap_or(0);
-        let mut bgrx = Vec::with_capacity(pixels.saturating_mul(4));
+        let mut bgra = Vec::with_capacity(pixels.saturating_mul(4));
         for y in 0..height {
             for x in 0..width {
                 let border =
@@ -134,14 +134,14 @@ impl TestPattern {
                 } else {
                     background
                 };
-                bgrx.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 0xFF]);
+                bgra.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 0xFF]);
             }
         }
         Capture {
             id: WINDOW_ID,
             width,
             height,
-            bgrx,
+            bgra,
         }
     }
 }

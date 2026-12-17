@@ -65,28 +65,54 @@ After a server restart, launch the alias again to attach to a running applicatio
 Use the window IDs in the current RAIL snapshot, not macOS window numbers.
 Clients can request a published window's bundle identifier to group windows from the same application.
 The server sends 16×16 and 32×32 application icons for document windows when available, unless the client suppresses icon orders.
-Maximize fits a resizable window to the main display's work area without switching Spaces.
-Restore returns it to its previous bounds, even after reconnecting to the same server process.
-While you drag or resize, the server tracks window geometry separately from screenshots.
-Clients that support scaled graphics show a stretched preview during resizing until the new image is ready.
-The preview stops at the nearest edge of the Mac work area, even on a larger client desktop.
-On release, the server moves the document window just far enough to fit and shrinks it only if it exceeds the work area.
-During interaction, the server uses the latest live frame for the active window and falls back to screenshots when no fresh frame is available.
-It continues to process input during capture.
-After the initial repaint, it sends changed regions rather than full-width rows when the client can accept them separately.
-Activating a document asks macOS to make that specific window the application's main window without promoting floating panels or sheets.
-Double-clicks and triple-clicks use the Mac's double-click interval.
 When the last published window closes, the server disconnects the client after 20 seconds; it never logs the user out.
 Opening another window cancels the countdown, and a new connection starts without one.
+
+### Placement and scaling
+
+You can drag documents across the client desktop even when it extends beyond the Mac display.
+The server translates pointer positions back to the Mac window and positions owned menus and sheets relative to their document.
+Clients that negotiate local move and resize can track the drag locally.
+Clients that support scaled graphics can show a stretched preview until the replacement image is ready.
+The app and the Mac main display's work area still limit the actual window size.
+Maximize fits a resizable window to that work area without switching Spaces.
+Restore returns it to its previous native bounds, even after reconnecting to the same server process.
+
+The monitor with the largest share of the window determines its scale.
+The server uses the monitor's desktop scale, then the connection's desktop scale, then 100% if neither is valid.
+At 200%, a 620×430-point document occupies 1240×860 client pixels before the menu strip.
+Scaling beyond the Mac's backing resolution adds no detail.
+RemoteApp accepts up to 16 client monitors within an 8192×8192 virtual desktop and handles live Display Control changes.
+Native Windows testing covered one monitor at 200%; mixed-DPI layouts were exercised with a loopback client.
+
+Each visible native window has its own ScreenCaptureKit stream, including background documents.
+The server sends color and opacity in the same graphics frame so rounded corners reveal the windows behind them.
+Minimizing a window stops its stream.
+The server never substitutes desktop pixels or screenshots for a missing window frame.
+After the initial repaint, the server groups changes across rows so a narrow scrolling column can update in one batch.
+If the changes exceed the client's frame budget, it rotates through horizontal strips so the bottom of the window still updates.
+Activating a document asks macOS to make that specific window the application's main window without promoting floating panels or sheets.
+Double-clicks and triple-clicks use the Mac's double-click interval.
+
+### Application menus
+
+Click a heading below the active document's title bar to open the Mac application's native menu.
+Hover over another heading to switch menus, or press Escape or click in the document to dismiss the menu.
+The strip adds 24 points per row without covering the document and wraps on narrow windows.
+It appears only when Accessibility identifies the focused standard window, its title bar and its application menus.
+The strip omits the Apple menu and system status items.
 
 ## Permissions
 
 Capture needs Screen Recording, window control and pointer hit-testing need Accessibility, and input injection needs event-posting permission.
 Grant these permissions to the server app bundle under System Settings > Privacy & Security.
 `--check-permissions` prints the current state as JSON.
-If ScreenCaptureKit drops a callback, the server discards the incomplete batch and retries once within the original five-second deadline.
+In desktop mode, the server retries a dropped capture callback once within the original five-second deadline.
 In RemoteApp mode, launching a real application without Screen Recording fails with `E_ACCESSDENIED` rather than presenting an empty window.
-The server disconnects if ScreenCaptureKit discovery fails, a capture batch times out, or a visible window produces no image for five seconds.
+RemoteApp retries interrupted streams and disconnects if a visible window cannot start or resume within five seconds.
+An unchanged image does not time out.
+The server disconnects rather than omitting windows if more than 16 native windows are visible or one BGRA frame per window would total more than 128 MiB.
+Capture queues and repaint history use additional memory.
 
 ## Keyboard and mouse shortcuts
 
@@ -94,6 +120,8 @@ RemoteApp forwards physical key positions by default.
 Use `--windows-shortcuts` to map common editing shortcuts such as Ctrl+C, Ctrl+V and Ctrl+Z to Command and Ctrl+click to Command+click.
 Known standalone terminal apps keep Control, but an embedded terminal inherits its host application's shortcuts.
 Use `--client-keyboard-layout` to translate printable keys using a matching layout installed on the Mac without switching the Mac's input source.
+For German, the server prefers the DIN 2137 layout so AltGr+Q types `@`.
+It falls back to the standard Mac German layout if DIN 2137 is unavailable.
 Unknown layouts and shortcuts keep their physical key positions.
 
 ## Clipboard sharing
@@ -117,18 +145,15 @@ With `--clipboard-rich`, this limit rises to 20 MiB.
 
 ## Current limits
 
-Only the main display is supported.
-RemoteApp always uses logical points.
+Desktop mode shares only the Mac's main display.
 RemoteApp sends the Mac cursor shape and hotspot separately from window pixels, scaled to fit 32 by 32 pixels.
 The client uses its default pointer if it lacks 32-bit pointer support, macOS supplies no shape, or the server cannot confirm the pointer is over a published app.
 In RemoteApp mode, an obscured window can still appear in full on the client.
-The server drops clicks and scrolling when Accessibility cannot confirm the published process at the pointer.
+The server drops clicks and scrolling if it cannot confirm the target process and window at the mapped pointer position.
 Move the window clear of the obstruction before retrying.
 On disconnect, the server releases held physical keys, Unicode input, and mouse buttons only while it still owns the console.
 If the input queue cannot accept a release, the server disconnects the client to trigger that cleanup.
 These checks do not isolate the shared desktop: focus and stacking can change between a check and the Quartz event.
-RemoteApp does not mirror the macOS menu bar.
-In the test VM, Control-F2 focused the menu bar, Right twice selected TextEdit's File menu, and Down opened it as a RemoteApp window.
 RDP Unicode input is supported, but input methods have not been validated.
 RAIL window actions require a unique Accessibility match in both directions.
 When visible documents share the same bounds, the server uses their titles to identify a sheet's owner only if all titles are available and exactly one matches.
