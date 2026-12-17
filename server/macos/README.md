@@ -63,10 +63,30 @@ Applications outlive the connection.
 Reconnecting to the same server process restores published windows without another launch.
 After a server restart, launch the alias again to attach to a running application.
 Use the window IDs in the current RAIL snapshot, not macOS window numbers.
-Clients can request a published window's bundle identifier to group windows from the same application.
-The server sends 16×16 and 32×32 application icons for document windows when available, unless the client suppresses icon orders.
-When the last published window closes, the server disconnects the client after 20 seconds; it never logs the user out.
-Opening another window cancels the countdown, and a new connection starts without one.
+Clients can request a window's bundle identifier to group windows from the same application.
+The extended reply includes the process ID and executable name when available.
+Document icons are 16×16 and 32×32 pixels, or 32×32 and 48×48 at 150% scale or higher on clients that support high-DPI icons.
+Clients can suppress document icons without hiding tray icons.
+After the last published window and tray icon disappear, the server disconnects the client after 20 seconds without logging the user out.
+A new window or tray icon cancels the countdown, and a new connection starts without one.
+
+### Windows taskbar and notification area
+
+On clients that negotiate shell integration, a Dock badge appears as an overlay on the application's document icons.
+The server uses labels of up to 260 UTF-16 code units when the Dock item's bundle URL matches a single published process.
+It shows up to two characters, `99+` for longer numbers or `!` for other long labels, and sends the full label as the overlay description.
+Clearing the Dock badge removes the overlay.
+
+Look in the Windows notification area, including its hidden icons, for menu bar items from launched applications.
+Each item uses the application's icon, not the live Mac menu bar artwork.
+The server refreshes tooltips and checks for added or removed items once a second.
+The published process must expose the item through Accessibility and provide an application icon.
+System items and items owned by separate, unpublished helper processes stay on the Mac.
+
+Click an icon to activate it or right-click to request its menu.
+If the item has no separate context action, both clicks perform the same action.
+Choose a menu command or press Escape to dismiss the menu.
+Closing the last document leaves the connection open while a tray icon remains, so you can reopen a document from the tray if the app offers that command.
 
 ### Placement and scaling
 
@@ -74,9 +94,11 @@ You can drag documents across the client desktop even when it extends beyond the
 The server translates pointer positions back to the Mac window and positions owned menus and sheets relative to their document.
 Clients that negotiate local move and resize can track the drag locally.
 Clients that support scaled graphics can show a stretched preview until the replacement image is ready.
+Windows Snap positions and resizes a document on the client.
 The app and the Mac main display's work area still limit the actual window size.
+For example, a snapped window can fill half the client width without reaching the bottom of the screen.
 Maximize fits a resizable window to that work area without switching Spaces.
-Restore returns it to its previous native bounds, even after reconnecting to the same server process.
+Restore returns a snapped or maximized window to its previous native bounds, even after reconnecting to the same server process.
 
 The monitor with the largest share of the window determines its scale.
 The server uses the monitor's desktop scale, then the connection's desktop scale, then 100% if neither is valid.
@@ -87,7 +109,7 @@ Native Windows testing covered one monitor at 200%; mixed-DPI layouts were exerc
 
 Each visible native window has its own ScreenCaptureKit stream, including background documents.
 The server sends color and opacity in the same graphics frame so rounded corners reveal the windows behind them.
-Minimizing a window stops its stream.
+Minimizing a window sends it to the Mac Dock and stops its stream.
 The server never substitutes desktop pixels or screenshots for a missing window frame.
 After the initial repaint, the server groups changes across rows so a narrow scrolling column can update in one batch.
 If the changes exceed the client's frame budget, it rotates through horizontal strips so the bottom of the window still updates.
@@ -121,10 +143,16 @@ Capture queues and repaint history use additional memory.
 RemoteApp forwards physical key positions by default.
 Use `--windows-shortcuts` to map common editing shortcuts such as Ctrl+C, Ctrl+V and Ctrl+Z to Command and Ctrl+click to Command+click.
 Known standalone terminal apps keep Control, but an embedded terminal inherits its host application's shortcuts.
+This option also handles Alt+Space and Alt+F4 when the client forwards the keystrokes instead of sending window commands.
+Use Alt+Space for the Windows system menu, separate from the Mac application's menus.
+Press R to restore, M to move, S to size, N to minimize, X to maximize or C to close.
+On clients with local move and resize, choose Move or Size, use the arrow keys, then press Enter to apply or Escape to cancel.
+
 Use `--client-keyboard-layout` to translate printable keys using a matching layout installed on the Mac without switching the Mac's input source.
+When the client sends a new keyboard profile, translation follows the layout change.
 For German, the server prefers the DIN 2137 layout so AltGr+Q types `@`.
 It falls back to the standard Mac German layout if DIN 2137 is unavailable.
-Unknown layouts and shortcuts keep their physical key positions.
+Unknown layouts, input method profiles and shortcuts keep their physical key positions.
 
 ## Clipboard sharing
 
@@ -156,11 +184,22 @@ Move the window clear of the obstruction before retrying.
 On disconnect, the server releases held physical keys, Unicode input, and mouse buttons only while it still owns the console.
 If the input queue cannot accept a release, the server disconnects the client to trigger that cleanup.
 These checks do not isolate the shared desktop: focus and stacking can change between a check and the Quartz event.
-RDP Unicode input is supported, but input methods have not been validated.
 RAIL window actions require a unique Accessibility match in both directions.
 When visible documents share the same bounds, the server uses their titles to identify a sheet's owner only if all titles are available and exactly one matches.
 The server uses the minimized state to distinguish otherwise identical windows and refuses ambiguous actions.
 Audio and drive redirection are not implemented.
+
+### Optional RemoteApp features
+
+The server negotiates these [MS-RDPERP] features per connection without changing the shared Mac login's preferences.
+
+| Feature | Behavior and limits |
+| --- | --- |
+| Window visibility and stacking | Client cloaking suspends capture and input without closing the window. With bidirectional cloaking, hiding and showing a Mac app preserves its window IDs and leaves its tray menu available. Z-order synchronization tracks local and remote activation. |
+| Shell integration | [Dock badges and tray icons](#windows-taskbar-and-notification-area) are supported, but not notification balloons, desktop toolbars or separate taskbar thumbnails for document tabs. |
+| Client settings | The server uses the work area, taskbar position, mouse button swap and system menu keyboard cues. It does not mirror system-wide settings such as high contrast, text scale or caret blink rate. |
+| Language and input | Unicode input and [keyboard layout changes](#keyboard-and-mouse-shortcuts) are supported. The server does not synchronize language bars or input method state, or send Mac input source changes to Windows. |
+| Power and screen saver | The server forwards requests from published processes to keep the display awake. It does not report Mac screen saver or lock settings. |
 
 ## Starting at login
 

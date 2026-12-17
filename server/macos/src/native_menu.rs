@@ -1,12 +1,16 @@
+use std::collections::HashMap;
+
 use anyhow::{Context as _, ensure};
+use ironrdp_pdu::window::IconInfo;
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{
     NSColor, NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSGraphicsContext, NSStringDrawing as _,
 };
 use objc2_application_services::AXUIElement;
-use objc2_core_foundation::{CFArray, CFBoolean, CFRetained, CFType, CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{CFArray, CFBoolean, CFRetained, CFType, CFURL, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
-    CGBitmapContextCreate, CGBitmapContextGetData, CGColorSpace, CGContext, CGImageAlphaInfo, CGImageByteOrderInfo,
+    CGBitmapContextCreate, CGBitmapContextCreateImage, CGBitmapContextGetData, CGColorSpace, CGContext,
+    CGImageAlphaInfo, CGImageByteOrderInfo,
 };
 use objc2_foundation::{NSDictionary, NSString};
 
@@ -41,25 +45,113 @@ pub(crate) struct MenuCommand {
     bounds: Bounds,
 }
 
-impl MenuCommand {
-    pub(crate) fn release(self, pressed: Self) -> anyhow::Result<()> {
-        ensure!(self == pressed, "menu item changed during click");
-        ax_perform(&self.item, "AXPress")
-    }
+fn children(element: &AXUIElement) -> anyhow::Result<Vec<CFRetained<AXUIElement>>> {
+    bounded_children(element, 64)
 }
 
-fn children(element: &AXUIElement) -> anyhow::Result<Vec<CFRetained<AXUIElement>>> {
+fn bounded_children(element: &AXUIElement, limit: usize) -> anyhow::Result<Vec<CFRetained<AXUIElement>>> {
     let children = ax_attribute(element, "AXChildren")?
         .downcast::<CFArray>()
         .ok()
-        .context("invalid menu children")?;
+        .context("invalid Accessibility element list")?;
     // SAFETY: Accessibility attribute arrays contain Core Foundation objects.
     let children = unsafe { CFRetained::cast_unchecked::<CFArray<CFType>>(children) };
-    ensure!(children.len() <= 64, "too many menu headings");
+    ensure!(children.len() <= limit, "too many Accessibility children");
     children
         .iter()
-        .map(|child| child.downcast::<AXUIElement>().ok().context("invalid menu child"))
+        .map(|child| {
+            child
+                .downcast::<AXUIElement>()
+                .ok()
+                .context("invalid Accessibility child")
+        })
         .collect()
+}
+
+pub(crate) fn dock_badges(pids: &[i32]) -> anyhow::Result<HashMap<i32, String>> {
+    let urls: Vec<_> = pids
+        .iter()
+        .filter_map(|&pid| Some((pid, super::running_application(pid)?.bundleURL()?)))
+        .collect();
+    let dock = super::running_pid("com.apple.dock").context("Dock is unavailable")?;
+    // SAFETY: Creating an application element has no preconditions.
+    let app = unsafe { AXUIElement::new_application(dock) };
+    limit_activation_wait(&app)?;
+    let mut badges = HashMap::new();
+    for list in children(&app)? {
+        if ax_string(&list, "AXRole").as_deref() != Some("AXList") {
+            continue;
+        }
+        for item in bounded_children(&list, 256)? {
+            let Some(url) = super::ax_optional_attribute(&item, "AXURL")? else {
+                continue;
+            };
+            let Some(url) = url.downcast_ref::<CFURL>() else {
+                continue;
+            };
+            // Match the published bundle's exact URL because application names can collide.
+            let mut matches = urls.iter().filter(|(_, app)| AsRef::<CFURL>::as_ref(&**app) == url);
+            if let Some(&(pid, _)) = matches.next()
+                && matches.next().is_none()
+                && ax_string(&item, "AXSubrole").as_deref() == Some("AXApplicationDockItem")
+                && let Some(label) = ax_string(&item, "AXStatusLabel")
+                && !label.is_empty()
+                && label.encode_utf16().count() <= 260
+            {
+                badges.insert(pid, label);
+            }
+        }
+    }
+    Ok(badges)
+}
+
+fn bitmap(width: usize, height: usize) -> anyhow::Result<CFRetained<CGContext>> {
+    let space = CGColorSpace::new_device_rgb().context("missing RGB color space")?;
+    // SAFETY: CoreGraphics owns the allocation for this bounded, packed BGRA bitmap.
+    unsafe {
+        CGBitmapContextCreate(
+            core::ptr::null_mut(),
+            width,
+            height,
+            8,
+            width * 4,
+            Some(&space),
+            CGImageByteOrderInfo::Order32Little.0 | CGImageAlphaInfo::PremultipliedFirst.0,
+        )
+    }
+    .context("cannot allocate menu bitmap")
+}
+
+pub(crate) fn badge_icon(label: &str) -> anyhow::Result<IconInfo> {
+    let context = bitmap(32, 32)?;
+    let graphics = NSGraphicsContext::graphicsContextWithCGContext_flipped(&context, false);
+    NSGraphicsContext::saveGraphicsState_class();
+    NSGraphicsContext::setCurrentContext(Some(&graphics));
+    let rect = CGRect::new(CGPoint::ZERO, CGSize::new(32.0, 32.0));
+    CGContext::clear_rect(Some(&context), rect);
+    NSColor::systemRedColor().setFill();
+    CGContext::fill_ellipse_in_rect(Some(&context), rect);
+    let short = if label.chars().count() <= 2 {
+        label
+    } else if label.bytes().all(|b| b.is_ascii_digit()) {
+        "99+"
+    } else {
+        "!"
+    };
+    let title = NSString::from_str(short);
+    let font = NSFont::boldSystemFontOfSize(if short == "99+" { 13.0 } else { 18.0 });
+    let white = NSColor::whiteColor();
+    // SAFETY: These AppKit keys take an NSFont and NSColor respectively.
+    let keys = unsafe { [NSFontAttributeName, NSForegroundColorAttributeName] };
+    let attrs = NSDictionary::<NSString, AnyObject>::from_slices(&keys, &[&font, &white]);
+    // SAFETY: The attributes have the documented types and a bitmap context is current.
+    let size = unsafe { title.sizeWithAttributes(Some(&attrs)) };
+    let point = CGPoint::new((32.0 - size.width) / 2.0, (32.0 - size.height) / 2.0);
+    // SAFETY: Draw with the same font and color in the current context.
+    unsafe { title.drawAtPoint_withAttributes(point, Some(&attrs)) };
+    NSGraphicsContext::restoreGraphicsState_class();
+    let image = CGBitmapContextCreateImage(Some(&context)).context("cannot draw Dock badge")?;
+    super::render_icon(&image, 32).context("cannot encode Dock badge")
 }
 
 fn flag(element: &AXUIElement, name: &'static str) -> anyhow::Result<bool> {
@@ -76,6 +168,104 @@ pub(crate) fn confirm_hover(pid: i32, x: u16, y: u16, hit: &AXUIElement) -> anyh
         "hover target changed"
     );
     Ok(())
+}
+
+pub(crate) struct StatusItem {
+    pub(crate) element: CFRetained<AXUIElement>,
+    pub(crate) tooltip: String,
+}
+
+impl StatusItem {
+    pub(crate) fn read(pid: i32, fallback: &str) -> anyhow::Result<Vec<Self>> {
+        // SAFETY: Creating an application element has no preconditions.
+        let app = unsafe { AXUIElement::new_application(pid) };
+        limit_activation_wait(&app)?;
+        // AppKit removes the entire bar with the last item, rather than returning an empty child list.
+        let Some(bar) = super::ax_optional_attribute(&app, "AXExtrasMenuBar")? else {
+            return Ok(Vec::new());
+        };
+        let items = children(bar.downcast_ref::<AXUIElement>().context("invalid extras menu bar")?)?;
+        let mut result = Vec::new();
+        for element in items {
+            limit_activation_wait(&element)?;
+            if ax_string(&element, "AXSubrole").context("missing status item role")? != "AXMenuExtra" {
+                continue;
+            }
+            let label = ["AXHelp", "AXDescription", "AXTitle"]
+                .into_iter()
+                .filter_map(|key| ax_string(&element, key))
+                .find(|text| !text.is_empty());
+            let mut units = 0;
+            let tooltip = label
+                .as_deref()
+                .unwrap_or(fallback)
+                .chars()
+                .take_while(|ch| {
+                    units += ch.len_utf16();
+                    *ch != '\0' && units < 128
+                })
+                .collect();
+            result.push(Self { element, tooltip });
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn press(&self, pid: i32, context: bool) -> anyhow::Result<()> {
+        ensure!(
+            Self::read(pid, "")?.iter().any(|item| item.element == self.element) && flag(&self.element, "AXEnabled")?,
+            "status item changed or disabled"
+        );
+        let action = if context && self.supports_context_menu()? {
+            "AXShowMenu"
+        } else {
+            "AXPress"
+        };
+        // AppKit can keep the action outstanding for the entire menu tracking loop.
+        super::ax_check(
+            // SAFETY: The timeout is positive and scoped to this retained element.
+            unsafe { self.element.set_messaging_timeout(0.04) },
+            "AXUIElementSetMessagingTimeout",
+        )?;
+        let result = ax_perform(&self.element, action);
+        if result.is_err() && self.selected() {
+            return Ok(());
+        }
+        result
+    }
+
+    fn supports_context_menu(&self) -> anyhow::Result<bool> {
+        let mut names = core::ptr::null();
+        super::ax_check(
+            // SAFETY: The out pointer receives a retained array of action names on success.
+            unsafe { self.element.copy_action_names(core::ptr::NonNull::from(&mut names)) },
+            "AXUIElementCopyActionNames",
+        )?;
+        let names = core::ptr::NonNull::new(names.cast_mut()).context("missing action names")?;
+        // SAFETY: AXUIElementCopyActionNames returns an owned CFArray of CFString.
+        let names = unsafe { CFRetained::from_raw(names.cast::<CFArray<objc2_core_foundation::CFString>>()) };
+        Ok(names.iter().any(|name| name.to_string() == "AXShowMenu"))
+    }
+
+    fn selected(&self) -> bool {
+        flag(&self.element, "AXSelected").unwrap_or(false)
+    }
+
+    pub(crate) fn popup(&self) -> Option<Bounds> {
+        if !self.selected() {
+            return None;
+        }
+        ax_bounds(children(&self.element).ok()?.first()?).ok()
+    }
+
+    pub(crate) fn cancel(&self) -> anyhow::Result<()> {
+        let menus = children(&self.element)?;
+        ax_perform(menus.first().context("missing status menu")?, "AXCancel")
+    }
+
+    pub(crate) fn command(&self, popup: &NativeWindow, point: (u16, u16)) -> anyhow::Result<MenuCommand> {
+        let root = self.popup().context("missing status menu")?;
+        MenuCommand::resolve(popup, point, &self.element, root, false)
+    }
 }
 
 impl MenuBar {
@@ -111,7 +301,7 @@ impl MenuBar {
         let bar = ax_attribute(&app, "AXMenuBar")?;
         let mut headings = children(bar.downcast_ref::<AXUIElement>().context("invalid menu bar")?)?;
         // The first AXMenuBar child is the Apple menu, regardless of locale.
-        // Status items belong to AXExtrasMenuBar, which we never query.
+        // Status items belong to a separate AXExtrasMenuBar.
         ensure!(1 < headings.len(), "no application menus");
         headings.remove(0);
         let zoom = ax_attribute(focused, "AXZoomButton")
@@ -196,40 +386,8 @@ impl MenuBar {
             popup.pid == self.pid && popup.owner == Some(self.window),
             "menu owner changed"
         );
-        let item = confirm_target(popup, x, y, true)?;
-        limit_activation_wait(&item)?;
-        ensure!(
-            ax_string(&item, "AXRole").as_deref() == Some("AXMenuItem") && flag(&item, "AXEnabled")?,
-            "not an enabled menu item"
-        );
-        let bounds = ax_bounds(&item)?;
-        ensure!(bounds.contains_point(x, y), "menu item moved");
-        let title = ax_string(&item, "AXTitle").context("missing command title")?;
         let heading = self.heading(index)?;
-        // AppKit reuses popup windows when switching headings, even while tracking a submenu.
-        let mut parent = ax_attribute(&item, "AXParent")?;
-        for depth in 0..16 {
-            let menu = parent.downcast_ref::<AXUIElement>().context("invalid menu parent")?;
-            let rect = ax_bounds(menu)?;
-            ensure!(depth != 0 || rect == popup.bounds, "popup moved");
-            let owner = ax_attribute(menu, "AXParent")?;
-            let owner = owner.downcast_ref::<AXUIElement>().context("invalid menu owner")?;
-            if *owner == *heading {
-                ensure!(rect == root && flag(&heading, "AXSelected")?, "menu selection changed");
-                return Ok(MenuCommand {
-                    window: popup.id,
-                    item,
-                    title,
-                    bounds,
-                });
-            }
-            ensure!(
-                ax_string(owner, "AXRole").as_deref() == Some("AXMenuItem"),
-                "unexpected menu owner"
-            );
-            parent = ax_attribute(owner, "AXParent")?;
-        }
-        anyhow::bail!("too many nested menus")
+        MenuCommand::resolve(popup, (x, y), &heading, root, true)
     }
 
     pub(crate) fn press(&self, index: usize, cancel: bool) -> anyhow::Result<()> {
@@ -239,6 +397,58 @@ impl MenuBar {
             return ax_perform(&heading, "AXCancel");
         }
         ax_perform(&heading, "AXPress")
+    }
+}
+
+impl MenuCommand {
+    pub(crate) fn release(self, pressed: Self) -> anyhow::Result<()> {
+        ensure!(self == pressed, "menu item changed during click");
+        ax_perform(&self.item, "AXPress")
+    }
+
+    fn resolve(
+        popup: &NativeWindow,
+        (x, y): (u16, u16),
+        heading: &AXUIElement,
+        root: Bounds,
+        require_active: bool,
+    ) -> anyhow::Result<Self> {
+        let item = confirm_target(popup, x, y, require_active)?;
+        limit_activation_wait(&item)?;
+        ensure!(
+            ax_string(&item, "AXRole").as_deref() == Some("AXMenuItem") && flag(&item, "AXEnabled")?,
+            "not an enabled menu item"
+        );
+        let bounds = ax_bounds(&item)?;
+        ensure!(bounds.contains_point(x, y), "menu item moved");
+        let title = ax_string(&item, "AXTitle").context("missing command title")?;
+        let menus = children(heading)?;
+        let dropdown = menus.first().context("missing dropdown")?;
+        // AppKit reuses popup windows when switching headings, even while tracking a submenu.
+        let mut parent = ax_attribute(&item, "AXParent")?;
+        for depth in 0..16 {
+            let menu = parent.downcast_ref::<AXUIElement>().context("invalid menu parent")?;
+            let rect = ax_bounds(menu)?;
+            ensure!(depth != 0 || rect == popup.bounds, "popup moved");
+            // A menu extra can have a proxy AXParent distinct from the element in AXExtrasMenuBar.
+            if *menu == **dropdown {
+                ensure!(rect == root && flag(heading, "AXSelected")?, "menu selection changed");
+                return Ok(MenuCommand {
+                    window: popup.id,
+                    item,
+                    title,
+                    bounds,
+                });
+            }
+            let owner = ax_attribute(menu, "AXParent")?;
+            let owner = owner.downcast_ref::<AXUIElement>().context("invalid menu owner")?;
+            ensure!(
+                ax_string(owner, "AXRole").as_deref() == Some("AXMenuItem"),
+                "unexpected menu owner"
+            );
+            parent = ax_attribute(owner, "AXParent")?;
+        }
+        anyhow::bail!("too many nested menus")
     }
 }
 
@@ -313,27 +523,14 @@ impl Strip {
         Ok(())
     }
 
-    fn render(&self) -> anyhow::Result<Vec<u8>> {
+    pub(crate) fn render(&self) -> anyhow::Result<Vec<u8>> {
         ensure!(
             self.width <= u32::from(MAX_DIMENSION) && self.height <= u32::from(MAX_DIMENSION),
             "oversized menu"
         );
         let width = usize::try_from(self.width)?;
         let height = usize::try_from(self.height)?;
-        let space = CGColorSpace::new_device_rgb().context("missing RGB color space")?;
-        // SAFETY: CoreGraphics owns the allocation for this bounded, packed BGRA bitmap.
-        let context = unsafe {
-            CGBitmapContextCreate(
-                core::ptr::null_mut(),
-                width,
-                height,
-                8,
-                width * 4,
-                Some(&space),
-                CGImageByteOrderInfo::Order32Little.0 | CGImageAlphaInfo::PremultipliedFirst.0,
-            )
-        }
-        .context("cannot allocate menu bitmap")?;
+        let context = bitmap(width, height)?;
         let graphics = NSGraphicsContext::graphicsContextWithCGContext_flipped(&context, false);
         NSGraphicsContext::saveGraphicsState_class();
         NSGraphicsContext::setCurrentContext(Some(&graphics));

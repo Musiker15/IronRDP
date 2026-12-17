@@ -17,7 +17,7 @@ use objc2::rc::Retained;
 use objc2::{AnyThread as _, MainThreadMarker};
 use objc2_app_kit::{NSApplicationActivationOptions, NSCursor, NSRunningApplication, NSScreen};
 use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement, AXValue, AXValueType};
-use objc2_core_foundation::{CFArray, CFBoolean, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{CFArray, CFBoolean, CFDictionary, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGColorSpace, CGContext, CGDataProvider, CGDisplayBounds, CGEvent, CGEventField,
     CGEventFlags, CGEventTapLocation, CGEventType, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, CGMainDisplayID,
@@ -35,6 +35,11 @@ pub(crate) mod menu;
 #[path = "native_stream.rs"]
 mod stream;
 pub(crate) use stream::WindowStream;
+
+#[link(name = "IOKit", kind = "framework")]
+unsafe extern "C" {
+    fn IOPMCopyAssertionsByProcess(assertions: *mut *const CFDictionary) -> i32;
+}
 
 const WINDOW_ACTION_MATCH_TIMEOUT: Duration = Duration::from_secs(2);
 const WINDOW_ACTION_MATCH_INTERVAL: Duration = Duration::from_millis(100);
@@ -568,11 +573,57 @@ fn running_application(pid: i32) -> Option<Retained<NSRunningApplication>> {
     NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
 }
 
-pub(crate) fn application_icons(pid: i32) -> Option<[IconInfo; 2]> {
+pub(crate) fn display_required(pids: &[i32]) -> anyhow::Result<bool> {
+    if pids.is_empty() {
+        return Ok(false);
+    }
+    let mut assertions = core::ptr::null();
+    // SAFETY: IOPMCopyAssertionsByProcess writes a retained dictionary on success.
+    let status = unsafe { IOPMCopyAssertionsByProcess(&mut assertions) };
+    ensure!(status == 0, "IOPMCopyAssertionsByProcess failed: {status:#x}");
+    type Assertions = NSDictionary<NSNumber, NSArray<NSDictionary<NSString, objc2::runtime::AnyObject>>>;
+    // SAFETY: IOPMLib.h specifies CFNumber PID keys and arrays of assertion dictionaries.
+    // These Core Foundation types are toll-free bridged to Foundation.
+    let assertions = unsafe { Retained::from_raw(assertions.cast_mut().cast::<Assertions>()) }
+        .context("missing power assertions")?;
+    for &pid in pids {
+        let Some(entries) = assertions.objectForKey(&NSNumber::new_i32(pid)) else {
+            continue;
+        };
+        for entry in entries.iter() {
+            let kind = entry
+                .objectForKey(ns_string!("AssertType"))
+                .and_then(|v| v.downcast::<NSString>().ok())
+                .context("missing power assertion type")?;
+            if (&*kind == ns_string!("PreventUserIdleDisplaySleep") || &*kind == ns_string!("NoDisplaySleepAssertion"))
+                && number(&entry, ns_string!("AssertLevel")) == Some(255)
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn process_image_name(pid: i32, bundle_id: &str) -> Option<String> {
+    let app = running_application(pid)?;
+    if app.isTerminated() || !app.bundleIdentifier()?.to_string().eq_ignore_ascii_case(bundle_id) {
+        return None;
+    }
+    let name = app.executableURL()?.lastPathComponent()?.to_string();
+    (name.encode_utf16().count() < 260).then_some(name)
+}
+
+pub(crate) fn application_icons(pid: i32) -> Option<[IconInfo; 3]> {
     let icon = running_application(pid)?.icon()?;
     // SAFETY: AppKit accepts a null destination rectangle and no context or hints.
     let image = unsafe { icon.CGImageForProposedRect_context_hints(core::ptr::null_mut(), None, None) }?;
-    Some([render_icon(&image, 16)?, render_icon(&image, 32)?])
+    // A 64-pixel BGRA icon would exceed the unfragmented Fast-Path order budget.
+    Some([
+        render_icon(&image, 16)?,
+        render_icon(&image, 32)?,
+        render_icon(&image, 48)?,
+    ])
 }
 
 fn bottom_up_bgra(image: &CGImage, width: u16, height: u16) -> Option<Vec<u8>> {
@@ -681,6 +732,10 @@ pub(crate) fn is_active(pid: i32) -> bool {
     running_application(pid).is_some_and(|app| app.isActive())
 }
 
+pub(crate) fn is_hidden(pid: i32) -> bool {
+    running_application(pid).is_some_and(|app| app.isHidden())
+}
+
 /// AX excludes foreign processes; the front-to-back window list distinguishes documents in the same process.
 pub(crate) fn confirm_target(
     window: &NativeWindow,
@@ -774,7 +829,7 @@ pub(crate) async fn window_action(window: &NativeWindow, action: WindowAction) -
                 while Instant::now() < deadline {
                     if !list_windows(&[window.pid])?
                         .iter()
-                        .any(|w| w.id == window_id && w.bounds == current.bounds)
+                        .any(|w| w.id == window_id && w.bounds != accepted)
                     {
                         break;
                     }
@@ -878,6 +933,10 @@ fn window_action_once(
     };
 
     ensure!(console_active(), "console session is no longer active");
+    // mstsc sends Activate before Restore, but AXRaise can block through the Dock animation.
+    if window.minimized && matches!(action, WindowAction::Restore | WindowAction::Maximize) {
+        activate(window.pid)?;
+    }
     match action {
         WindowAction::Raise => {
             activate(window.pid)?;
@@ -952,13 +1011,20 @@ fn ax_check(error: AXError, what: &str) -> anyhow::Result<()> {
 }
 
 fn ax_attribute(element: &AXUIElement, name: &'static str) -> anyhow::Result<CFRetained<CFType>> {
+    ax_optional_attribute(element, name)?.with_context(|| format!("{name} is empty"))
+}
+
+fn ax_optional_attribute(element: &AXUIElement, name: &'static str) -> anyhow::Result<Option<CFRetained<CFType>>> {
     let mut value: *const CFType = core::ptr::null();
     // SAFETY: `value` is a valid out pointer, and a successful call returns an owned reference.
     let error = unsafe { element.copy_attribute_value(&CFString::from_static_str(name), NonNull::from(&mut value)) };
+    if matches!(error, AXError::NoValue | AXError::AttributeUnsupported) {
+        return Ok(None);
+    }
     ax_check(error, name)?;
     let value = NonNull::new(value.cast_mut()).ok_or_else(|| anyhow!("{name} is empty"))?;
     // SAFETY: the copy rule transfers ownership of `value`.
-    Ok(unsafe { CFRetained::from_raw(value) })
+    Ok(Some(unsafe { CFRetained::from_raw(value) }))
 }
 
 fn ax_value<T: Default>(element: &AXUIElement, name: &'static str, kind: AXValueType) -> anyhow::Result<T> {

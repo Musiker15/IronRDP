@@ -145,7 +145,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
                 width: MAX_DIMENSION,
                 height: MAX_DIMENSION,
             }))
-            .with_remote_app(Some(remote_app_capabilities()))
+            .with_remote_app(Some(remote_app_capabilities(config.client_keyboard_layout)))
             .with_static_channel_factory(Box::new(RailFactory { controller: tx.clone() }))
             .with_gfx_factory(Some(Box::new(graphics)))
             .with_connection_handler(Some(Box::new(Connections { end, tx })))
@@ -175,11 +175,15 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         .context("RDP server failed")
 }
 
-fn remote_app_capabilities() -> RemoteAppCapabilities {
+fn remote_app_capabilities(client_keyboard_layout: bool) -> RemoteAppCapabilities {
+    let mut support_level = RailSupportLevel::SUPPORTED
+        | RailSupportLevel::HANDSHAKE_EX_SUPPORTED
+        | RailSupportLevel::SHELL_INTEGRATION_SUPPORTED
+        | RailSupportLevel::HIDE_MINIMIZED_APPS_SUPPORTED
+        | RailSupportLevel::WINDOW_CLOAKING_SUPPORTED;
+    support_level.set(RailSupportLevel::LANGUAGE_IME_SYNC_SUPPORTED, client_keyboard_layout);
     RemoteAppCapabilities {
-        rail: Rail {
-            support_level: RailSupportLevel::SUPPORTED | RailSupportLevel::HANDSHAKE_EX_SUPPORTED,
-        },
+        rail: Rail { support_level },
         window_list: WindowList {
             support_level: WindowSupportLevel::SupportedEx,
             // UNTESTED: mstsc rejects even uncached icons with zero cache capacity.
@@ -399,7 +403,8 @@ impl ConnectionHandler for Connections {
     }
 
     fn on_remote_app_capabilities(&mut self, capabilities: Option<&RemoteAppCapabilities>) -> ServerResult<()> {
-        if !capabilities.is_some_and(|caps| caps.window_list.support_level == WindowSupportLevel::SupportedEx) {
+        let Some(caps) = capabilities.filter(|caps| caps.window_list.support_level == WindowSupportLevel::SupportedEx)
+        else {
             warn!("Rejecting a client without extended RemoteApp window support");
             return Err(ServerError::new(
                 "extended RemoteApp window support required",
@@ -407,7 +412,7 @@ impl ConnectionHandler for Connections {
                     ProtocolIndependentCode::ServerDeniedConnection,
                 )),
             ));
-        }
+        };
 
         if !native::console_active() {
             return Err(ServerError::new(
@@ -417,7 +422,12 @@ impl ConnectionHandler for Connections {
                 )),
             ));
         }
-        Ok(())
+        self.tx
+            .try_send(ControllerEvent::Capabilities {
+                generation: current_generation(),
+                rail: caps.rail.support_level,
+            })
+            .map_err(|_| ServerError::reason("RemoteApp", "could not deliver client capabilities"))
     }
 
     fn on_disconnected(
@@ -460,7 +470,7 @@ mod tests {
             end: tx,
             tx: mpsc::channel(1).0,
         };
-        let mut caps = remote_app_capabilities();
+        let mut caps = remote_app_capabilities(false);
         caps.window_list.support_level = WindowSupportLevel::Supported;
         assert!(handler.on_remote_app_capabilities(Some(&caps)).is_err());
     }

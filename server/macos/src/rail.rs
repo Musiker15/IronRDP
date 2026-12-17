@@ -70,7 +70,7 @@ impl SvcProcessor for RailServer {
         debug!(generation = self.generation, "Starting RAIL channel with HandshakeEx");
         let handshake = RailPdu::HandshakeEx(HandshakeExPdu {
             build_number: BUILD_NUMBER,
-            flags: HandshakeExPdu::HIDEF,
+            flags: HandshakeExPdu::HIDEF | HandshakeExPdu::SNAP_ARRANGE,
         });
         // MS-RDPERP 1.5 requires header visibility at the server, not at the client.
         // With SHOW_PROTOCOL, mstsc ignores the handshake and never requests its app.
@@ -138,7 +138,7 @@ mod tests {
         assert_eq!(chunk[4] & 0x10, 0);
         let bytes = &chunk[8..];
         assert_eq!(&bytes[..4], &[0x13, 0, 12, 0]);
-        assert_eq!(bytes[8] & 1, 1);
+        assert_eq!(bytes[8] & 5, 5);
     }
 
     // oracle: reference Windows 11 mstsc 10.0.26100.8875 replies to HandshakeEx with Client Status first.

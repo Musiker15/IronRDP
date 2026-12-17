@@ -18,10 +18,11 @@ use ironrdp_egfx::server::GraphicsPipelineServer;
 use ironrdp_graphics::diff::{Rect, find_different_rects_sub};
 use ironrdp_pdu::geometry::ExclusiveRectangle;
 use ironrdp_pdu::input::fast_path::SynchronizeFlags;
+use ironrdp_pdu::rdp::capability_sets::RailSupportLevel;
 use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode};
 use ironrdp_pdu::window::{
-    DesktopOrder, IconInfo, IconSource, MonitoredDesktop, ShowState, WindowIcon, WindowOrder, WindowOrderBody,
-    WindowPoint, WindowSize, WindowState, WindowStyle, WindowingOrder,
+    DesktopOrder, IconInfo, IconSource, MonitoredDesktop, ResizeMargins, ShowState, WindowIcon, WindowOrder,
+    WindowOrderBody, WindowPoint, WindowSize, WindowState, WindowStyle, WindowingOrder,
 };
 use ironrdp_rail::{
     ClientStatusPdu, ClientSystemParameter, ExecutePdu, ExecuteResult, ExecuteResultPdu, GetApplicationIdResponsePdu,
@@ -45,10 +46,16 @@ use crate::native::{self, Bounds, Button, Capture, InputEvent, NativeWindow, Per
 use crate::server::GfxHandler;
 use crate::test_pattern::{self, TestPattern};
 
+#[path = "system_menu.rs"]
+mod system_menu;
+#[path = "tray.rs"]
+mod tray;
+
 /// Time after the last application window closes before the connection ends, as Windows RemoteApp does.
 const LAST_WINDOW_GRACE: Duration = Duration::from_secs(20);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const INTERACTIVE_INTERVAL: Duration = Duration::from_millis(16);
+const DOCK_ANIMATION_TIMEOUT: Duration = Duration::from_secs(1);
 /// Most bytes of window pixels in one graphics pipeline update, so a frame fits one uncompressed ZGFX segment.
 const MAX_REGION_BYTES: usize = 60 * 1024;
 /// Limit each transport write even when the client suspends frame acknowledgements.
@@ -89,6 +96,10 @@ pub(crate) enum ControllerEvent {
         klid: u32,
         layout: anyhow::Result<Layout>,
     },
+    Capabilities {
+        generation: u64,
+        rail: RailSupportLevel,
+    },
     Layout {
         generation: u64,
         request: DisplayControlMonitorLayout,
@@ -119,15 +130,19 @@ pub(crate) fn current_generation() -> u64 {
 
 struct PublishedApp {
     bundle_id: String,
-    icons: Option<[IconInfo; 2]>,
+    icons: Option<[IconInfo; 3]>,
 }
 
 struct RemoteWindow {
     rail_id: u32,
+    badge: Option<String>,
+    client_cloaked: bool,
+    app_hidden: bool,
     owner: Option<u32>,
     native: NativeWindow,
     /// Last bounds sent to the client, which can have a larger work area than the Mac.
     displayed: Bounds,
+    resize_margin: Option<u32>,
     /// Keep the client's position when macOS pulls the backing window back on screen.
     client_origin: Option<(i32, i32)>,
     monitor: usize,
@@ -147,12 +162,48 @@ struct RemoteWindow {
     next_strip: usize,
     missing_image_deadline: Option<Instant>,
     announced: Option<ShowState>,
-    restore_bounds: Option<Bounds>,
+    dock_animation_deadline: Option<Instant>,
+    restore: Option<RestorePlacement>,
     /// Last window and work area checked outside a drag, so a fixed-size window is not moved every poll.
     checked_placement: Option<(Bounds, Bounds)>,
 }
 
+#[derive(Clone, Copy)]
+struct RestorePlacement {
+    native: Bounds,
+    client_origin: Option<(i32, i32)>,
+    maximized: bool,
+}
+
 impl RemoteWindow {
+    fn cloaked(&self) -> bool {
+        self.client_cloaked || self.app_hidden
+    }
+
+    fn resize_edge(&self, (x, y): (i32, i32)) -> Option<MoveSizeType> {
+        use MoveSizeType::*;
+        let margin = self.resize_margin?;
+        let b = self.displayed;
+        let right = b.x.saturating_add_unsigned(b.width);
+        let bottom = b.y.saturating_add_unsigned(b.height);
+        if !(b.x.saturating_sub_unsigned(margin)..right.saturating_add_unsigned(margin)).contains(&x)
+            || !(b.y.saturating_sub_unsigned(margin)..bottom.saturating_add_unsigned(margin)).contains(&y)
+        {
+            return None;
+        }
+        match (x < b.x, right <= x, y < b.y, bottom <= y) {
+            (true, _, true, _) => Some(TopLeft),
+            (_, true, true, _) => Some(TopRight),
+            (true, _, _, true) => Some(BottomLeft),
+            (_, true, _, true) => Some(BottomRight),
+            (true, ..) => Some(Left),
+            (_, true, ..) => Some(Right),
+            (_, _, true, _) => Some(Top),
+            (_, _, _, true) => Some(Bottom),
+            _ => None,
+        }
+    }
+
     fn menu_hit(&self, (x, y): (i32, i32)) -> Option<(&Strip, Option<usize>)> {
         let strip = self.strip.as_ref()?;
         let x = x - self.displayed.x;
@@ -337,7 +388,8 @@ impl RemoteWindow {
             grab.anchor_resize(&mut rect);
         }
         let placed = layout.reachable(rect, self.monitor, work);
-        if self.client_origin.is_some() || placed != rect {
+        // AXPosition can arrive before AXSize; clamping that intermediate frame must not move the restore point.
+        if anchor.is_some() || resize.is_some() {
             self.client_origin = Some((placed.x, placed.y));
         }
         placed
@@ -352,8 +404,9 @@ impl RemoteWindow {
     }
 
     fn needs_capture(&self, input: &InputState, grab: Option<&PointerGrab>) -> bool {
-        self.native.id != test_pattern::WINDOW_ID
+        !matches!(self.native.id, test_pattern::WINDOW_ID | system_menu::WINDOW_ID)
             && !self.native.minimized
+            && !self.cloaked()
             && (self.preview.is_none() || input.pressed_buttons & Button::Left.bit() == 0)
             && !grab.is_some_and(|g| {
                 g.window == self.rail_id && g.local && !g.released && g.kind != Some(MoveSizeType::Move)
@@ -386,6 +439,7 @@ struct PointerGrab {
     local: bool,
     released: bool,
     forwarded_motion: bool,
+    keyboard_preview: Option<Bounds>,
     last_native: (u16, u16),
     strip: Option<(i32, i32)>,
 }
@@ -406,6 +460,7 @@ impl PointerGrab {
             local: false,
             released: false,
             forwarded_motion: false,
+            keyboard_preview: None,
             last_native: window.native_point((x, y)),
             strip: window.strip.as_ref().map(|s| {
                 (
@@ -456,6 +511,35 @@ impl PointerGrab {
             );
         }
         self.last_native
+    }
+
+    // Some clients forward keys instead of running a local window manager loop.
+    fn keyboard_step(&mut self, event: &KeyboardEvent, area: Bounds) -> Option<Bounds> {
+        let rect = self.keyboard_preview.as_mut()?;
+        let KeyboardEvent::Pressed { code, .. } = *event else {
+            return None;
+        };
+        let step = self.scale.pixels(8);
+        let (dx, dy) = match code {
+            0x01 | 0x1C => {
+                self.released = true;
+                return (code == 0x1C).then_some(*rect);
+            }
+            0x48 => (0, -step),
+            0x4B => (-step, 0),
+            0x4D => (step, 0),
+            0x50 => (0, step),
+            _ => return None,
+        };
+        if self.kind == Some(MoveSizeType::KeyMove) {
+            rect.x = rect.x.saturating_add(dx);
+            rect.y = rect.y.saturating_add(dy);
+        } else {
+            rect.width = rect.width.saturating_add_signed(dx).max(1);
+            rect.height = rect.height.saturating_add_signed(dy).max(1);
+        }
+        *rect = rect.fit_inside(area);
+        None
     }
 
     fn resize_at(&self, (x, y): (i32, i32)) -> Bounds {
@@ -523,6 +607,8 @@ impl Click {
 #[derive(Default)]
 pub(crate) struct InputState {
     pressed_buttons: u8,
+    physical_buttons: u8,
+    swapped: bool,
     click: Option<Click>,
     pressed_keys: PressedKeys,
     high_surrogates: [Option<u16>; 2],
@@ -546,6 +632,29 @@ impl Drop for InputState {
 }
 
 impl InputState {
+    fn map_buttons(&mut self, event: &mut MouseEvent, swap: bool) {
+        let MouseEvent::Button { button, pressed, .. } = event else {
+            return;
+        };
+        let (bit, opposite) = match button {
+            MouseButton::Left => (Button::Left.bit(), MouseButton::Right),
+            MouseButton::Right => (Button::Right.bit(), MouseButton::Left),
+            _ => return,
+        };
+        // Keep the mapping through the last release, including clicks consumed by a menu or local drag.
+        if self.physical_buttons == 0 {
+            self.swapped = swap;
+        }
+        if *pressed {
+            self.physical_buttons |= bit;
+        } else {
+            self.physical_buttons &= !bit;
+        }
+        if self.swapped {
+            *button = opposite;
+        }
+    }
+
     // Releases belong to the original press even when focus or the pointer has moved.
     pub(crate) fn keyboard(&mut self, event: KeyboardEvent) -> Option<InputEvent> {
         let input = match event {
@@ -695,6 +804,8 @@ pub(crate) struct Controller {
     events: Option<mpsc::UnboundedSender<ServerEvent>>,
     generation: u64,
     client_status: Option<ClientStatusPdu>,
+    client_rail: RailSupportLevel,
+    display_request: Option<(Instant, bool)>,
     pending_executes: VecDeque<ExecutePdu>,
     pending_rail: VecDeque<(Instant, oneshot::Receiver<()>)>,
     gfx: Option<GfxServerHandle>,
@@ -716,17 +827,24 @@ pub(crate) struct Controller {
     next_rail_id: u32,
     /// Indexed by CoreGraphics number, not by the ID sent to the client.
     windows: BTreeMap<u32, RemoteWindow>,
+    tray: tray::Tray,
+    system_menu: Option<system_menu::SystemMenu>,
+    alt_owner: Option<u32>,
     menu: Option<MenuBar>,
     menu_stale: bool,
     menu_press: Option<MenuCommand>,
     pending_insets: HashMap<(i32, u32), Instant>,
     z_order: Vec<u32>,
+    marker: Option<u32>,
+    local_focus: bool,
     /// Active window last reported to the client.
     active_window: u32,
     desktop_hooked: bool,
     had_window: bool,
     grace_deadline: Option<Instant>,
     input: InputState,
+    swap_buttons: bool,
+    keyboard_cues: bool,
     client_pointer: (u16, u16),
     grab: Option<PointerGrab>,
     keyboard_layout: Option<KeyboardLayout>,
@@ -744,6 +862,8 @@ impl Controller {
             events: None,
             generation: 0,
             client_status: None,
+            client_rail: RailSupportLevel::empty(),
+            display_request: None,
             pending_executes: VecDeque::new(),
             pending_rail: VecDeque::new(),
             gfx: None,
@@ -763,16 +883,23 @@ impl Controller {
             test_pattern: None,
             next_rail_id: 1,
             windows: BTreeMap::new(),
+            tray: tray::Tray::default(),
+            system_menu: None,
+            alt_owner: None,
             menu: None,
             menu_stale: false,
             menu_press: None,
             pending_insets: HashMap::new(),
             z_order: Vec::new(),
+            marker: None,
+            local_focus: false,
             active_window: MonitoredDesktop::NO_ACTIVE_WINDOW,
             desktop_hooked: false,
             had_window: false,
             grace_deadline: None,
             input: InputState::default(),
+            swap_buttons: false,
+            keyboard_cues: false,
             client_pointer: (0, 0),
             grab: None,
             keyboard_layout: None,
@@ -800,6 +927,7 @@ impl Controller {
                 || self.windows.values().any(|w| {
                     (w.preview.is_some() || w.pending_frame.is_some() || w.missing_image_deadline.is_some())
                         && !w.native.minimized
+                        && !w.cloaked()
                 });
             // Independent timers can send two sizes within one display refresh and make mstsc jump back.
             // Drain queued input before an extra poll, but keep regular polls running under sustained input.
@@ -848,14 +976,17 @@ impl Controller {
                 Work::Event(event) => self.handle(event).await,
                 Work::Poll { motion } => self.poll(motion).await,
             }
-            // A desktop snapshot can release several queued launches at once.
-            // Finish their replies before consuming another request, without retrying ambiguous launches.
-            while let Some((deadline, written)) = self.pending_rail.pop_front() {
-                if !matches!(tokio::time::timeout_at(deadline, written).await, Ok(Ok(()))) {
-                    warn!("RAIL reply failed or timed out; disconnecting the client");
-                    self.disconnect(ProtocolIndependentCode::ServerDeniedConnection);
-                    break;
-                }
+            self.flush_rail().await;
+        }
+    }
+
+    // Finish queued replies before consuming another request, without retrying ambiguous launches.
+    async fn flush_rail(&mut self) {
+        while let Some((deadline, written)) = self.pending_rail.pop_front() {
+            if !matches!(tokio::time::timeout_at(deadline, written).await, Ok(Ok(()))) {
+                warn!("RAIL reply failed or timed out; disconnecting the client");
+                self.disconnect(ProtocolIndependentCode::ServerDeniedConnection);
+                break;
             }
         }
     }
@@ -907,6 +1038,12 @@ impl Controller {
                     self.set_layout(layout);
                 }
             }
+            ControllerEvent::Capabilities { generation, rail } => {
+                self.adopt(generation);
+                if generation == self.generation {
+                    self.client_rail = rail;
+                }
+            }
             ControllerEvent::Layout { generation, request } => {
                 if generation == self.generation {
                     self.set_layout(self.layout.changed(&request));
@@ -915,11 +1052,47 @@ impl Controller {
             ControllerEvent::Keyboard(event)
                 if self.desktop_hooked && !self.layout_dirty || matches!(event, KeyboardEvent::Synchronize(_)) =>
             {
-                self.on_keyboard(event);
+                if let Some(grab) = self
+                    .grab
+                    .as_mut()
+                    .filter(|g| !g.released && g.keyboard_preview.is_some())
+                    && matches!(event, KeyboardEvent::Pressed { .. } | KeyboardEvent::UnicodePressed(_))
+                {
+                    let area = self
+                        .client_area
+                        .filter(|_| self.layout.monitors.len() == 1)
+                        .unwrap_or(self.layout.desktop);
+                    if let Some(bounds) = grab.keyboard_step(&event, area) {
+                        let id = grab.window;
+                        self.apply_window_action(id, WindowAction::Move(bounds), false).await;
+                    }
+                } else if matches!(event, KeyboardEvent::Pressed { code: 1, .. })
+                    && let Some((_, item, _)) = self.tray.menu()
+                {
+                    if let Err(error) = item.cancel() {
+                        debug!(%error, "Cannot dismiss status menu");
+                    }
+                } else if let Some(command) = self.window_shortcut(&event) {
+                    self.on_rail(RailPdu::SystemCommand(command)).await;
+                } else if let Some(menu) = &mut self.system_menu
+                    && matches!(event, KeyboardEvent::Pressed { .. } | KeyboardEvent::UnicodePressed(_))
+                {
+                    let action = menu.keyboard(&event);
+                    self.menu_action(action).await;
+                } else {
+                    self.on_keyboard(event);
+                }
                 self.feedback_until = Instant::now() + POLL_INTERVAL;
             }
-            ControllerEvent::Mouse(event, received) if self.desktop_hooked && !self.layout_dirty => {
-                if let Some(grab) = self.grab.as_mut().filter(|g| g.local && !g.released) {
+            ControllerEvent::Mouse(mut event, received) if self.desktop_hooked && !self.layout_dirty => {
+                self.input.map_buttons(&mut event, self.swap_buttons);
+                if let Some(menu) = &mut self.system_menu {
+                    if let MouseEvent::Move { x, y } | MouseEvent::Button { x, y, .. } = event {
+                        self.client_pointer = (x, y);
+                    }
+                    let action = menu.mouse(&event, self.layout.point(self.client_pointer));
+                    self.menu_action(action).await;
+                } else if let Some(grab) = self.grab.as_mut().filter(|g| g.local && !g.released) {
                     if let MouseEvent::Move { x, y } = event {
                         // Some mstsc configurations keep forwarding motion instead of moving the local frame.
                         self.client_pointer = (x, y);
@@ -938,10 +1111,10 @@ impl Controller {
                         if grab.kind == Some(MoveSizeType::Move) {
                             grab.track(point);
                         } else {
-                            let rect = grab.resize_at(point);
-                            debug!(?rect, "Applying local resize");
+                            let rect = grab.keyboard_preview.unwrap_or_else(|| grab.resize_at(point));
+                            debug!(?rect, "Applying local window rectangle");
                             let window = grab.window;
-                            self.apply_window_action(window, WindowAction::Move(rect)).await;
+                            self.apply_window_action(window, WindowAction::Move(rect), false).await;
                         }
                     }
                 } else {
@@ -975,8 +1148,11 @@ impl Controller {
             self.end_local_move();
             self.input = InputState::default();
             self.client_area = None;
+            self.tray.taskbar = None;
         }
         self.grab = None;
+        self.system_menu = None;
+        self.alt_owner = None;
         self.menu_press = None;
         for window in self.windows.values_mut() {
             window.retire_stream();
@@ -1044,11 +1220,15 @@ impl Controller {
 
     fn reset_connection(&mut self) {
         self.input = InputState::default();
+        self.swap_buttons = false;
+        self.keyboard_cues = false;
         self.client_pointer = (0, 0);
         self.grab = None;
         self.keyboard_layout = None;
         self.feedback_until = Instant::now();
         self.client_status = None;
+        self.client_rail = RailSupportLevel::empty();
+        self.display_request = None;
         self.client_area = None;
         self.pending_executes.clear();
         self.pending_rail.clear();
@@ -1065,6 +1245,10 @@ impl Controller {
         self.grace_deadline = None;
         for window in self.windows.values_mut() {
             window.announced = None;
+            window.badge = None;
+            window.dock_animation_deadline = None;
+            window.client_cloaked = false;
+            window.app_hidden = false;
             window.client_origin = None;
             window.checked_placement = None;
             window.retire_stream();
@@ -1074,6 +1258,11 @@ impl Controller {
             window.valid.clear();
         }
         self.z_order.clear();
+        self.marker = None;
+        self.local_focus = false;
+        self.tray = tray::Tray::default();
+        self.system_menu = None;
+        self.alt_owner = None;
         self.menu = None;
         self.menu_stale = false;
         self.menu_press = None;
@@ -1081,14 +1270,115 @@ impl Controller {
         self.active_window = MonitoredDesktop::NO_ACTIVE_WINDOW;
     }
 
+    fn window_shortcut(&mut self, event: &KeyboardEvent) -> Option<ironrdp_rail::SystemCommandPdu> {
+        let owner = self.alt_owner.take();
+        let KeyboardEvent::Pressed {
+            code,
+            extended: false,
+            extended1: false,
+        } = *event
+        else {
+            return None;
+        };
+        if !self.config.windows_shortcuts || self.system_menu.is_some() || self.local_focus || self.grab.is_some() {
+            return None;
+        }
+        let window_id = self.active_window;
+        if code == 0x38 && (owner == Some(window_id) || self.input.pressed_keys.release_events().next().is_none()) {
+            self.alt_owner = Some(window_id);
+            return None;
+        }
+        if owner != Some(window_id) {
+            return None;
+        }
+        let window = self.rail_window(window_id)?;
+        if window.native.is_popup()
+            || window.cloaked()
+            || window.native.minimized
+            || window.native.id != test_pattern::WINDOW_ID && !native::is_active(window.native.pid)
+        {
+            return None;
+        }
+        let command = match code {
+            0x39 => SystemCommand::KeyMenu,
+            0x3E => SystemCommand::Close,
+            _ => return None,
+        };
+        Some(ironrdp_rail::SystemCommandPdu { window_id, command })
+    }
+
+    async fn menu_action(&mut self, action: system_menu::Action) {
+        match action {
+            system_menu::Action::Keep => {}
+            system_menu::Action::Dismiss => self.system_menu = None,
+            system_menu::Action::Execute(command) => {
+                self.system_menu = None;
+                self.on_rail(RailPdu::SystemCommand(command)).await;
+            }
+        }
+    }
+
+    fn show_system_menu(&mut self, window_id: u32, point: Option<(i32, i32)>) {
+        if self.grab.is_some() || self.input.pressed_buttons != 0 {
+            return;
+        }
+        let Some(owner) = self
+            .rail_window(window_id)
+            .filter(|w| !w.cloaked() && !w.native.is_popup())
+        else {
+            return;
+        };
+        let local_move = self
+            .client_status
+            .is_some_and(|s| s.flags & ClientStatusPdu::ALLOW_LOCAL_MOVE_SIZE != 0);
+        self.system_menu = Some(system_menu::SystemMenu::new(self, owner, point, local_move));
+        debug!(window_id, ?point, "Opening window system menu");
+        self.feedback_until = Instant::now() + POLL_INTERVAL;
+    }
+
     async fn on_rail(&mut self, pdu: RailPdu) {
         match pdu {
             RailPdu::ClientStatus(status) => {
                 debug!(flags = status.flags, "RAIL client status");
                 self.client_status = Some(status);
+                if status.flags & ClientStatusPdu::POWER_DISPLAY_REQUEST == 0 {
+                    self.display_request = None;
+                }
+                if status.flags & ClientStatusPdu::Z_ORDER_SYNC == 0 {
+                    self.marker = None;
+                    self.local_focus = false;
+                } else if self.marker.is_none() && self.next_rail_id != MonitoredDesktop::NO_ACTIVE_WINDOW {
+                    let window_id_marker = self.next_rail_id;
+                    self.next_rail_id += 1;
+                    self.marker = Some(window_id_marker);
+                    self.send_rail(RailPdu::ZOrderSync(ironrdp_rail::ZOrderSyncPdu { window_id_marker }));
+                }
+            }
+            RailPdu::LanguageImeInfo(profile)
+                if self.config.client_keyboard_layout
+                    && self.client_rail.contains(RailSupportLevel::LANGUAGE_IME_SYNC_SUPPORTED) =>
+            {
+                // An input processor owns composition; do not translate through the previous layout.
+                self.keyboard_layout = match profile.profile_type {
+                    ironrdp_rail::LanguageProfileType::KeyboardLayout => {
+                        KeyboardLayout::resolve(profile.keyboard_layout)
+                    }
+                    ironrdp_rail::LanguageProfileType::InputProcessor => None,
+                };
+                debug!(
+                    klid = profile.keyboard_layout,
+                    translated = self.keyboard_layout.is_some(),
+                    "Updated client keyboard profile"
+                );
             }
             RailPdu::ClientSystemParameters(params) => {
-                if let ClientSystemParameter::WorkArea(rect) = params.parameter {
+                if let ClientSystemParameter::MouseButtonSwap(swap) = params.parameter {
+                    self.swap_buttons = swap;
+                } else if let ClientSystemParameter::KeyboardCues(always) = params.parameter {
+                    self.keyboard_cues = always;
+                } else if let ClientSystemParameter::TaskbarPosition(rect) = params.parameter {
+                    self.tray.taskbar = (rect.left < rect.right && rect.top < rect.bottom).then_some(rect);
+                } else if let ClientSystemParameter::WorkArea(rect) = params.parameter {
                     if !(rect.left < rect.right && rect.top < rect.bottom) {
                         warn!(?rect, "Ignoring empty or inverted client work area");
                         return;
@@ -1112,76 +1402,183 @@ impl Controller {
             }
             _ if !self.desktop_hooked => warn!("Ignoring window control before desktop synchronization"),
             RailPdu::Execute(request) => self.on_execute(request),
+            RailPdu::Cloak(request) if self.client_rail.contains(RailSupportLevel::WINDOW_CLOAKING_SUPPORTED) => {
+                let Some(window) = self
+                    .windows
+                    .values_mut()
+                    .find(|w| w.announced.is_some() && w.rail_id == request.window_id)
+                else {
+                    return;
+                };
+                window.client_cloaked = request.cloaked;
+                if request.cloaked {
+                    window.retire_stream();
+                    if self.grab.as_ref().is_some_and(|g| g.window == request.window_id) {
+                        self.end_local_move();
+                        self.grab = None;
+                        self.input = InputState::default();
+                    }
+                    self.menu_press = None;
+                }
+            }
+            RailPdu::NotifyEvent(event) => {
+                if self.input.pressed_buttons == 0 && self.tray.notify(&self.apps, event) {
+                    self.system_menu = None;
+                    self.local_focus = false;
+                    self.feedback_until = Instant::now() + POLL_INTERVAL;
+                }
+            }
             RailPdu::GetApplicationIdRequest(request) => {
                 let window_id = request.window_id;
-                if let Some(window) = self.rail_window(window_id)
-                    && let Some(app) = self.apps.get(&window.native.pid)
+                if let Some(pid) = self
+                    .rail_window(window_id)
+                    .map(|w| w.native.pid)
+                    .or_else(|| self.tray.owner(window_id))
+                    && let Some(app) = self.apps.get(&pid)
                 {
-                    self.send_rail(RailPdu::GetApplicationIdResponse(GetApplicationIdResponsePdu {
-                        window_id,
-                        application_id: app.bundle_id.clone(),
-                    }));
+                    let application_id = app.bundle_id.clone();
+                    let response = if self
+                        .client_status
+                        .is_some_and(|s| s.flags & ClientStatusPdu::GET_APPID_RESPONSE_EX != 0)
+                        && let Ok(process_id) = u32::try_from(pid)
+                        && let Some(process_image_name) = native::process_image_name(pid, &application_id)
+                    {
+                        RailPdu::GetApplicationIdResponseEx(ironrdp_rail::GetApplicationIdResponseExPdu {
+                            window_id,
+                            application_id,
+                            process_id,
+                            process_image_name,
+                        })
+                    } else {
+                        RailPdu::GetApplicationIdResponse(GetApplicationIdResponsePdu {
+                            window_id,
+                            application_id,
+                        })
+                    };
+                    self.send_rail(response);
                 }
             }
             RailPdu::Activate(activate) => {
-                if activate.enabled {
-                    self.apply_window_action(activate.window_id, WindowAction::Raise).await;
+                // Without a marker the client can only deactivate the last active remote window.
+                if self.marker == Some(activate.window_id)
+                    || self.marker.is_none()
+                        && !activate.enabled
+                        && self.active_window == activate.window_id
+                        && self.rail_window(activate.window_id).is_some()
+                {
+                    self.local_focus = true;
+                    self.alt_owner = None;
+                    self.system_menu = None;
+                    if let Some(grab) = self.grab.as_mut().filter(|g| g.keyboard_preview.is_some()) {
+                        grab.released = true;
+                    }
+                } else if activate.enabled
+                    && self
+                        .rail_window(activate.window_id)
+                        .is_some_and(|w| !w.cloaked() && !w.native.minimized && w.native.id != system_menu::WINDOW_ID)
+                {
+                    if self.system_menu.as_ref().is_some_and(|m| m.owner != activate.window_id) {
+                        self.system_menu = None;
+                    }
+                    self.local_focus = false;
+                    self.apply_window_action(activate.window_id, WindowAction::Raise, false)
+                        .await;
                 }
             }
+            RailPdu::SystemMenu(request) => {
+                self.show_system_menu(
+                    request.window_id,
+                    Some((i32::from(request.left), i32::from(request.top))),
+                );
+            }
             RailPdu::SystemCommand(command) => {
+                debug!(?command, "Processing window system command");
+                self.system_menu = None;
                 let action = match command.command {
                     SystemCommand::Close => WindowAction::Close,
                     SystemCommand::Minimize => WindowAction::Minimize,
                     SystemCommand::Restore => WindowAction::Restore,
                     SystemCommand::Maximize => WindowAction::Maximize,
-                    other => {
-                        warn!(?other, "Unsupported RAIL system command");
+                    SystemCommand::Move | SystemCommand::Size => {
+                        if self.grab.is_none()
+                            && self.input.pressed_buttons == 0
+                            && self
+                                .client_status
+                                .is_some_and(|s| s.flags & ClientStatusPdu::ALLOW_LOCAL_MOVE_SIZE != 0)
+                            && let Some(w) = self
+                                .rail_window(command.window_id)
+                                .filter(|w| !w.cloaked() && !w.native.minimized && !w.native.is_popup())
+                        {
+                            let mut grab = PointerGrab::new(w, self.layout.point(self.client_pointer));
+                            grab.keyboard_preview = Some(w.displayed);
+                            grab.kind = Some(if command.command == SystemCommand::Move {
+                                MoveSizeType::KeyMove
+                            } else {
+                                MoveSizeType::KeySize
+                            });
+                            self.grab = Some(grab);
+                            self.start_local_move();
+                        }
                         return;
                     }
+                    SystemCommand::KeyMenu => {
+                        self.show_system_menu(command.window_id, None);
+                        return;
+                    }
+                    SystemCommand::Default => {
+                        if self.rail_window(command.window_id).is_some_and(|w| w.native.minimized) {
+                            WindowAction::Restore
+                        } else {
+                            WindowAction::Raise
+                        }
+                    }
                 };
-                self.apply_window_action(command.window_id, action).await;
+                self.apply_window_action(command.window_id, action, false).await;
             }
-            RailPdu::WindowMove(window_move) => {
-                let rect = window_move.rectangle;
+            RailPdu::WindowMove(ironrdp_rail::WindowMovePdu {
+                window_id,
+                rectangle: rect,
+            })
+            | RailPdu::SnapArrange(ironrdp_rail::SnapArrangePdu {
+                window_id,
+                rectangle: rect,
+            }) => {
+                // Move and Snap include the transparent frame, unlike Window Information orders.
+                let margin = self.rail_window(window_id).and_then(|w| w.resize_margin).unwrap_or(0);
+                let margin = i32::try_from(margin).expect("bounded resize margin");
                 let (Ok(width), Ok(height)) = (
-                    u32::try_from(i32::from(rect.right) - i32::from(rect.left)),
-                    u32::try_from(i32::from(rect.bottom) - i32::from(rect.top)),
+                    u32::try_from(i32::from(rect.right) - i32::from(rect.left) - 2 * margin),
+                    u32::try_from(i32::from(rect.bottom) - i32::from(rect.top) - 2 * margin),
                 ) else {
-                    warn!(
-                        window_id = window_move.window_id,
-                        "Ignoring an inverted window move rectangle"
-                    );
+                    warn!(window_id, "Ignoring an inverted window move rectangle");
                     return;
                 };
                 if width == 0 || height == 0 {
-                    warn!(
-                        window_id = window_move.window_id,
-                        "Ignoring an empty window move rectangle"
-                    );
+                    warn!(window_id, "Ignoring an empty window move rectangle");
                     return;
                 }
                 // A window larger than the desktop serves no purpose and costs memory per frame.
                 let bounds = Bounds {
-                    x: i32::from(rect.left),
-                    y: i32::from(rect.top),
+                    x: i32::from(rect.left) + margin,
+                    y: i32::from(rect.top) + margin,
                     width: width.min(self.layout.desktop.width),
                     height: height.min(self.layout.desktop.height),
                 };
-                debug!(
-                    ?bounds,
-                    window_id = window_move.window_id,
-                    "Received client window rectangle"
-                );
+                debug!(?bounds, window_id, "Received client window rectangle");
                 if let Some(grab) = self
                     .grab
                     .as_mut()
-                    .filter(|g| g.local && !g.released && g.window == window_move.window_id)
+                    .filter(|g| g.local && !g.released && g.window == window_id)
                 {
                     grab.released = true;
                     grab.origin = (bounds.x, bounds.y);
                 }
-                self.apply_window_action(window_move.window_id, WindowAction::Move(bounds))
-                    .await;
+                self.apply_window_action(
+                    window_id,
+                    WindowAction::Move(bounds),
+                    matches!(pdu, RailPdu::SnapArrange(_)),
+                )
+                .await;
             }
             other => debug!(?other, "Ignoring RAIL PDU"),
         }
@@ -1193,6 +1590,16 @@ impl Controller {
             .find(|window| window.announced.is_some() && window.rail_id == window_id)
     }
 
+    fn send_window_extents(&mut self, window_id: u32) {
+        let area = self.layout.desktop;
+        let w = i16::try_from(area.width).expect("bounded desktop");
+        let h = i16::try_from(area.height).expect("bounded desktop");
+        self.send_rail(RailPdu::MinMaxInfo(MinMaxInfoPdu {
+            window_id,
+            values: [w, h, 0, 0, 1, 1, w, h],
+        }));
+    }
+
     fn start_local_move(&mut self) {
         if self
             .client_status
@@ -1202,7 +1609,7 @@ impl Controller {
         }
         let Some(grab) = &mut self.grab else { return };
         let Some(kind) = grab.kind else { return };
-        if grab.local || self.input.pressed_buttons & Button::Left.bit() == 0 {
+        if grab.local {
             return;
         }
         let (x, y) = if kind == MoveSizeType::Move {
@@ -1213,28 +1620,23 @@ impl Controller {
         let (Ok(x), Ok(y)) = (i16::try_from(x), i16::try_from(y)) else {
             return;
         };
-        let area = self.layout.desktop;
-        let (Ok(w), Ok(h)) = (i16::try_from(area.width), i16::try_from(area.height)) else {
-            return;
-        };
         let window_id = grab.window;
         // End AppKit's tracking loop before Windows takes over, or it can overwrite the final AXSize.
-        self.input.post(InputEvent::Button {
-            x: f64::from(grab.last_native.0),
-            y: f64::from(grab.last_native.1),
-            button: Button::Left,
-            pressed: false,
-        });
+        if self.input.pressed_buttons & Button::Left.bit() != 0 {
+            self.input.post(InputEvent::Button {
+                x: f64::from(grab.last_native.0),
+                y: f64::from(grab.last_native.1),
+                button: Button::Left,
+                pressed: false,
+            });
+        }
         if self.input.pressed_buttons & Button::Left.bit() != 0 {
             self.disconnect(ProtocolIndependentCode::RpcInitiatedDisconnect);
             return;
         }
         grab.local = true;
         debug!(window_id, ?kind, x, y, "Starting local move or resize");
-        self.send_rail(RailPdu::MinMaxInfo(MinMaxInfoPdu {
-            window_id,
-            values: [w, h, 0, 0, 1, 1, w, h],
-        }));
+        self.send_window_extents(window_id);
         if self.grab.is_some() {
             self.send_rail(RailPdu::LocalMoveSize(LocalMoveSizePdu {
                 window_id,
@@ -1262,14 +1664,20 @@ impl Controller {
         }));
     }
 
-    async fn apply_window_action(&mut self, window_id: u32, action: WindowAction) {
-        let Some(entry) = self.rail_window(window_id) else {
+    async fn apply_window_action(&mut self, window_id: u32, action: WindowAction, snap: bool) {
+        let Some(entry) = self
+            .rail_window(window_id)
+            .filter(|w| !w.cloaked() && w.native.id != system_menu::WINDOW_ID)
+        else {
             warn!(window_id, ?action, "RAIL request names an unknown window");
             return;
         };
         let window = &entry.native;
         let native_id = window.id;
+        let restoring = window.minimized && matches!(action, WindowAction::Restore | WindowAction::Maximize);
         let requested = action;
+        let restore = entry.restore;
+        let client_origin = entry.client_origin;
         let action = if let WindowAction::Move(bounds) = action
             && native_id != test_pattern::WINDOW_ID
             && !window.is_popup()
@@ -1278,6 +1686,13 @@ impl Controller {
             let height = bounds.height.saturating_sub(entry.strip_height());
             if (bounds.width, height) == (entry.scale.length(size.width), entry.scale.length(size.height)) {
                 if let Some(entry) = self.windows.get_mut(&native_id) {
+                    if snap {
+                        entry.restore = Some(RestorePlacement {
+                            native: restore.map_or(size, |r| r.native),
+                            client_origin: restore.map_or(client_origin, |r| r.client_origin),
+                            maximized: false,
+                        });
+                    }
                     entry.client_origin = Some((bounds.x, bounds.y));
                 }
                 return;
@@ -1296,9 +1711,9 @@ impl Controller {
         } else {
             action
         };
-        let action = match (action, entry.restore_bounds) {
-            (WindowAction::Restore, Some(bounds)) if !window.minimized => WindowAction::Move(bounds),
-            (WindowAction::Maximize, Some(_)) if !window.minimized => return,
+        let action = match (action, restore) {
+            (WindowAction::Restore, Some(placement)) if !window.minimized => WindowAction::Move(placement.native),
+            (WindowAction::Maximize, Some(placement)) if placement.maximized && !window.minimized => return,
             _ => action,
         };
         let original = if native_id == test_pattern::WINDOW_ID {
@@ -1329,7 +1744,7 @@ impl Controller {
         } else {
             match native::window_action(window, action).await {
                 Ok(bounds) => {
-                    if action == WindowAction::Raise
+                    if (action == WindowAction::Raise || restoring)
                         && let Some(pattern) = &mut self.test_pattern
                     {
                         pattern.set_focused(false);
@@ -1342,22 +1757,34 @@ impl Controller {
                 }
             }
         };
+        if restoring {
+            self.local_focus = false;
+        }
         if let Some(entry) = self.windows.get_mut(&native_id) {
-            match action {
-                WindowAction::Maximize => {
-                    entry.restore_bounds.get_or_insert(original);
+            if action == WindowAction::Minimize {
+                entry.dock_animation_deadline = Some(Instant::now() + DOCK_ANIMATION_TIMEOUT);
+            }
+            if snap || action == WindowAction::Maximize {
+                entry.restore = Some(RestorePlacement {
+                    native: restore.map_or(original, |r| r.native),
+                    client_origin: restore.map_or(client_origin, |r| r.client_origin),
+                    maximized: !snap,
+                });
+            } else if matches!(action, WindowAction::Move(_)) {
+                entry.restore = None;
+            }
+            if action == WindowAction::Maximize {
+                entry.client_origin = None;
+            } else if matches!(action, WindowAction::Move(_)) {
+                entry.checked_placement = None;
+                if requested == WindowAction::Restore {
+                    entry.client_origin = restore.and_then(|r| r.client_origin);
+                } else if let WindowAction::Move(bounds) = requested
+                    && !entry.native.is_popup()
+                    && native_id != test_pattern::WINDOW_ID
+                {
+                    entry.client_origin = Some((bounds.x, bounds.y));
                 }
-                WindowAction::Move(_) => {
-                    entry.restore_bounds = None;
-                    entry.checked_placement = None;
-                    if let WindowAction::Move(bounds) = requested
-                        && !entry.native.is_popup()
-                        && native_id != test_pattern::WINDOW_ID
-                    {
-                        entry.client_origin = Some((bounds.x, bounds.y));
-                    }
-                }
-                _ => {}
             }
         }
     }
@@ -1380,6 +1807,7 @@ impl Controller {
             self.send_execute_result(&request, ExecuteResult::Fail, RAW_INVALID_ARGUMENT);
             return;
         }
+        self.local_focus = false;
         match publication {
             Publication::TestPattern => {
                 if let Some(pattern) = &mut self.test_pattern {
@@ -1495,16 +1923,34 @@ impl Controller {
         let Some(input) = self.input.keyboard(event) else {
             return;
         };
+        if self.local_focus || self.rail_window(self.active_window).is_some_and(RemoteWindow::cloaked) {
+            return;
+        }
         if let Some(pattern) = self.test_pattern.as_mut()
             && pattern.is_focused()
         {
-            pattern.on_key(input);
+            if !self
+                .windows
+                .get(&test_pattern::WINDOW_ID)
+                .is_some_and(RemoteWindow::cloaked)
+            {
+                pattern.on_key(input);
+            }
             return;
         }
         let Some((&pid, app)) = self.apps.iter().find(|(pid, _)| native::is_active(**pid)) else {
             debug!("Ignoring keyboard input without a focused published application");
             return;
         };
+        if self
+            .z_order
+            .iter()
+            .filter_map(|id| self.rail_window(*id))
+            .find(|w| w.native.pid == pid && !w.native.minimized)
+            .is_some_and(RemoteWindow::cloaked)
+        {
+            return;
+        }
         if let Some(layout) = &mut self.keyboard_layout
             && let Some(text) = layout.translate(&self.input.pressed_keys, pid, input)
         {
@@ -1541,6 +1987,22 @@ impl Controller {
                     ..
                 }
             );
+            if let Some(window) = target
+                && let Some(kind) = window.resize_edge(point)
+            {
+                if click
+                    && window.streaming
+                    && self.tray.menu().is_none()
+                    && self.menu.as_ref().is_none_or(|m| m.selected.is_none())
+                {
+                    let mut grab = PointerGrab::new(window, point);
+                    grab.kind = Some(kind);
+                    self.grab = Some(grab);
+                    self.start_local_move();
+                }
+                self.input.click = None;
+                return;
+            }
             if let Some((strip, index)) = target.and_then(|w| w.menu_hit(point)) {
                 let selected = strip.menu.selected.map(|(i, _)| i);
                 if !self.menu_stale
@@ -1551,6 +2013,16 @@ impl Controller {
                     && let Err(error) = strip.menu.press(i, selected == index)
                 {
                     debug!(%error, "Cannot activate application menu");
+                }
+                self.input.click = None;
+                return;
+            }
+            if click
+                && target.is_none_or(|w| !w.native.is_menu())
+                && let Some((_, item, _)) = self.tray.menu()
+            {
+                if let Err(error) = item.cancel() {
+                    debug!(%error, "Cannot dismiss status menu");
                 }
                 self.input.click = None;
                 return;
@@ -1618,6 +2090,9 @@ impl Controller {
             if let Some(pattern) = &mut self.test_pattern
                 && !pattern.minimized()
             {
+                if matches!(input, InputEvent::Button { pressed: true, .. }) {
+                    self.local_focus = false;
+                }
                 pattern.on_pointer(input);
             }
             return;
@@ -1646,6 +2121,7 @@ impl Controller {
                 return;
             }
             if let InputEvent::Button { button, .. } = input {
+                self.local_focus = false;
                 // Use receipt time, not dispatch time: a slow capture can queue two unrelated presses together.
                 let count = previous
                     .filter(|last| {
@@ -1680,20 +2156,28 @@ impl Controller {
 
     fn menu_button(&mut self, point: (i32, i32), pressed: bool) -> bool {
         let previous = self.menu_press.take();
-        let Some(menu) = self.menu.as_ref().filter(|m| m.selected.is_some() || self.menu_stale) else {
-            return false;
-        };
         if self.input.pressed_buttons != 0 {
             return false;
         }
         let Some(window) = self.window_at(point.0, point.1).filter(|w| w.native.is_menu()) else {
             return false;
         };
+        let status = self.tray.menu().filter(|(pid, ..)| *pid == window.native.pid);
+        let menu = self.menu.as_ref().filter(|m| m.selected.is_some() || self.menu_stale);
+        if status.is_none() && menu.is_none() {
+            return false;
+        }
         // Never replay an uncertain menu action as a Quartz click on a possibly different command.
-        if self.menu_stale || !window.streaming || !pressed && previous.is_none() {
+        if status.is_none() && self.menu_stale || !window.streaming || !pressed && previous.is_none() {
             return true;
         }
-        match menu.command(&window.native, window.native_point(point)) {
+        let command = if let Some((_, item, _)) = status {
+            item.command(&window.native, window.native_point(point))
+        } else {
+            menu.expect("checked above")
+                .command(&window.native, window.native_point(point))
+        };
+        match command {
             Ok(command) if pressed => self.menu_press = Some(command),
             Ok(command) => {
                 if let Some(previous) = previous
@@ -1712,7 +2196,11 @@ impl Controller {
         let (x, y) = self.layout.point(self.client_pointer);
         let shape = self
             .window_at(x, y)
-            .filter(|window| window.native.id != test_pattern::WINDOW_ID && window.menu_hit((x, y)).is_none())
+            .filter(|window| {
+                !matches!(window.native.id, test_pattern::WINDOW_ID | system_menu::WINDOW_ID)
+                    && window.resize_edge((x, y)).is_none()
+                    && window.menu_hit((x, y)).is_none()
+            })
             .and_then(|window| {
                 let (x, y) = window.native_point((x, y));
                 sample(&window.native, x, y, window.scale.percent())
@@ -1742,13 +2230,14 @@ impl Controller {
         self.z_order
             .iter()
             .filter_map(|id| self.rail_window(*id))
-            .filter(|window| !window.native.minimized)
+            .filter(|window| !window.native.minimized && !window.cloaked())
             .find(|window| {
                 let b = window.displayed;
-                x >= b.x
-                    && y >= b.y
-                    && i64::from(x) < i64::from(b.x) + i64::from(b.width)
-                    && i64::from(y) < i64::from(b.y) + i64::from(b.height)
+                window.resize_edge((x, y)).is_some()
+                    || x >= b.x
+                        && y >= b.y
+                        && i64::from(x) < i64::from(b.x) + i64::from(b.width)
+                        && i64::from(y) < i64::from(b.y) + i64::from(b.height)
             })
     }
 
@@ -1844,6 +2333,27 @@ impl Controller {
         }
 
         let pids: Vec<i32> = self.apps.keys().copied().collect();
+        let now = Instant::now();
+        if self
+            .client_status
+            .is_some_and(|s| s.flags & ClientStatusPdu::POWER_DISPLAY_REQUEST != 0)
+            && self.display_request.is_none_or(|(next, _)| next <= now)
+        {
+            let active = native::display_required(&pids).unwrap_or_else(|error| {
+                warn!(%error, "Cannot verify display power assertions; withdrawing display request");
+                false
+            });
+            let previous = self.display_request.replace((now + Duration::from_secs(1), active));
+            if previous.is_none_or(|(_, old)| old != active) {
+                debug!(active, "Synchronizing display power request");
+                self.send_rail(RailPdu::PowerDisplayRequest(ironrdp_rail::PowerDisplayRequestPdu {
+                    active,
+                }));
+                if self.client_status.is_none() {
+                    return;
+                }
+            }
+        }
         // Only a window once shown counts while off screen, as minimized; apps own many hidden windows.
         let mut current = match native::list_windows(&pids) {
             Ok(windows) => windows,
@@ -1860,10 +2370,10 @@ impl Controller {
                     .get(&window.id)
                     .is_some_and(|old| old.native.pid == window.pid && !old.native.is_popup())
         });
-        let permissions = (!current.is_empty()).then(Permissions::query);
+        let permissions = (!pids.is_empty()).then(Permissions::query);
         let can_position = permissions.is_some_and(|permissions| permissions.accessibility);
         if can_position {
-            for pid in pids {
+            for &pid in &pids {
                 if let Err(error) = native::reconcile_windows(pid, &mut current) {
                     trace!(pid, %error, "Accessibility window reconciliation unavailable");
                 }
@@ -1886,6 +2396,11 @@ impl Controller {
                 .collect();
             current.retain(|w| !pending.contains(&w.id));
         }
+        let hidden: Vec<_> = pids
+            .into_iter()
+            .filter(|&pid| current.iter().any(|w| w.pid == pid && w.minimized) && native::is_hidden(pid))
+            .collect();
+        let cloaks = self.sync_hidden_apps(&mut current, &hidden);
         if let Some(window) = current.iter().filter(|w| !w.minimized).nth(MAX_STREAMS) {
             warn!(
                 id = window.id,
@@ -1924,8 +2439,22 @@ impl Controller {
             self.refresh_menu(owner, |pid| MenuBar::read(pid, &current));
         }
         let deadline = Instant::now() + WRITE_TIMEOUT;
-        let orders = self.window_orders(&current);
-        self.start_local_move();
+        let tray = self.tray.refresh(
+            &self.apps,
+            &mut self.next_rail_id,
+            can_position,
+            current.iter().any(NativeWindow::is_menu),
+            self.client_rail.contains(RailSupportLevel::SHELL_INTEGRATION_SUPPORTED)
+                && self
+                    .client_status
+                    .is_some_and(|s| s.flags & ClientStatusPdu::SUPPRESS_ICON_ORDERS == 0),
+        );
+        let mut orders = self.window_orders(&current);
+        let index = orders.len() - usize::from(!self.desktop_hooked);
+        orders.splice(index..index, tray);
+        if self.input.pressed_buttons & Button::Left.bit() != 0 {
+            self.start_local_move();
+        }
         if self.events.is_none() {
             return;
         }
@@ -1953,6 +2482,24 @@ impl Controller {
             self.disconnect(ProtocolIndependentCode::ServerDeniedConnection);
             return;
         }
+        // Until mstsc receives Min Max Info, snapping moves the window but preserves its initial size.
+        let mut new_documents = Vec::new();
+        if self
+            .client_status
+            .is_some_and(|s| s.flags & ClientStatusPdu::ALLOW_LOCAL_MOVE_SIZE != 0)
+        {
+            for order in &orders {
+                if let WindowingOrder::Window(WindowOrder {
+                    window_id,
+                    is_new: true,
+                    ..
+                }) = order
+                    && self.rail_window(*window_id).is_some_and(|w| !w.native.is_popup())
+                {
+                    new_documents.push(*window_id);
+                }
+            }
+        }
         for orders in window_order_batches(orders) {
             if current_generation() != self.generation {
                 self.reset_connection();
@@ -1969,6 +2516,25 @@ impl Controller {
             if !matches!(result, Ok(Ok(Ok(WindowingOrdersStatus::Written)))) {
                 warn!(?result, "Window synchronization failed");
                 self.disconnect(ProtocolIndependentCode::RpcInitiatedDisconnect);
+                return;
+            }
+        }
+        for cloak in cloaks {
+            debug!(
+                window_id = cloak.window_id,
+                cloaked = cloak.cloaked,
+                "Synchronizing application visibility"
+            );
+            self.send_rail(RailPdu::Cloak(cloak));
+            self.flush_rail().await;
+            if self.client_status.is_none() {
+                return;
+            }
+        }
+        for window_id in new_documents {
+            self.send_window_extents(window_id);
+            self.flush_rail().await;
+            if self.client_status.is_none() {
                 return;
             }
         }
@@ -1990,7 +2556,7 @@ impl Controller {
                 return;
             }
         }
-        self.update_grace(Instant::now(), !current.is_empty() || self.test_pattern.is_some());
+        self.update_grace(Instant::now(), !current.is_empty() || !self.tray.is_empty());
         if can_position && self.input.pressed_buttons == 0 && self.grab.is_none() {
             match native::work_area() {
                 Ok(area) => self.fit_windows(area),
@@ -2004,10 +2570,45 @@ impl Controller {
         }
     }
 
+    fn sync_hidden_apps(&mut self, current: &mut Vec<NativeWindow>, hidden: &[i32]) -> Vec<ironrdp_rail::CloakPdu> {
+        let supported = self
+            .client_status
+            .is_some_and(|s| s.flags & ClientStatusPdu::BIDIRECTIONAL_CLOAK != 0);
+        let mut changes = Vec::new();
+        current.retain(|native| {
+            // A hidden app can still present an on-screen menu from its status item.
+            let cloaked = native.minimized && hidden.contains(&native.pid);
+            if cloaked && !supported {
+                return false;
+            }
+            let Some(window) = self
+                .windows
+                .get_mut(&native.id)
+                .filter(|w| w.native.pid == native.pid && w.announced.is_some())
+            else {
+                return !cloaked;
+            };
+            if window.app_hidden != cloaked {
+                window.app_hidden = cloaked;
+                if cloaked {
+                    window.retire_stream();
+                }
+                if supported && !window.client_cloaked {
+                    changes.push(ironrdp_rail::CloakPdu {
+                        window_id: window.rail_id,
+                        cloaked,
+                    });
+                }
+            }
+            true
+        });
+        changes
+    }
+
     fn fit_windows(&mut self, area: Bounds) {
         for window in self.windows.values_mut() {
             let native = &window.native;
-            if native.minimized || native.is_popup() || native.id == test_pattern::WINDOW_ID {
+            if window.cloaked() || native.minimized || native.is_popup() || native.id == test_pattern::WINDOW_ID {
                 window.checked_placement = None;
                 continue;
             }
@@ -2030,6 +2631,24 @@ impl Controller {
     }
 
     fn window_orders(&mut self, current: &[NativeWindow]) -> Vec<WindowingOrder> {
+        if self.system_menu.as_ref().is_some_and(|menu| {
+            self.rail_window(menu.owner).is_none_or(|w| {
+                w.cloaked()
+                    || !current
+                        .iter()
+                        .any(|n| n.id == w.native.id && n.pid == w.native.pid && n.minimized == w.native.minimized)
+            })
+        }) {
+            self.system_menu = None;
+        }
+        let mut with_menu;
+        let current = if let Some(menu) = &self.system_menu {
+            with_menu = current.to_vec();
+            with_menu.insert(0, menu.window.clone());
+            with_menu.as_slice()
+        } else {
+            current
+        };
         let mut orders = Vec::new();
         if !self.desktop_hooked {
             orders.push(WindowingOrder::Desktop(DesktopOrder::ActivelyMonitored(
@@ -2079,7 +2698,8 @@ impl Controller {
         for native in current {
             // AppKit can shift a document to fit a sheet and shift it back when the sheet closes.
             // Neither adjustment is an application request to move the client window.
-            if let Some(parent) = native.owner.and_then(|owner| self.windows.get_mut(&owner))
+            if native.id != system_menu::WINDOW_ID
+                && let Some(parent) = native.owner.and_then(|owner| self.windows.get_mut(&owner))
                 && parent.announced.is_some()
             {
                 parent.checked_placement = None;
@@ -2098,9 +2718,13 @@ impl Controller {
                 native.id,
                 RemoteWindow {
                     rail_id: self.next_rail_id,
+                    badge: None,
+                    client_cloaked: false,
+                    app_hidden: false,
                     owner: None,
                     native: native.clone(),
                     displayed: native.bounds,
+                    resize_margin: None,
                     client_origin: None,
                     monitor: self.layout.primary,
                     scale: self.layout.scale(self.layout.primary),
@@ -2116,7 +2740,8 @@ impl Controller {
                     next_strip: 0,
                     missing_image_deadline: None,
                     announced: None,
-                    restore_bounds: None,
+                    dock_animation_deadline: None,
+                    restore: None,
                     checked_placement: None,
                 },
             );
@@ -2145,9 +2770,31 @@ impl Controller {
             let Some(entry) = self.windows.get_mut(&native.id) else {
                 continue;
             };
+            // CoreGraphics marks every hidden application's window off screen, even if it isn't minimized.
+            if entry.app_hidden {
+                continue;
+            }
+            // WindowServer reports the Dock animation as a series of resizes that mstsc can retain.
+            // Bound the wait in case the app really changed size while minimized.
+            if !native.minimized {
+                let now = Instant::now();
+                if entry.announced == Some(ShowState::Minimized) {
+                    if entry.native.bounds == native.bounds {
+                        entry.dock_animation_deadline = None;
+                    } else {
+                        entry
+                            .dock_animation_deadline
+                            .get_or_insert(now + DOCK_ANIMATION_TIMEOUT);
+                    }
+                }
+                if entry.dock_animation_deadline.is_some_and(|deadline| now < deadline) {
+                    continue;
+                }
+            }
+            entry.dock_animation_deadline = None;
             let show_state = if native.minimized {
                 ShowState::Minimized
-            } else if entry.restore_bounds.is_some() {
+            } else if entry.restore.is_some_and(|r| r.maximized) {
                 ShowState::Maximized
             } else {
                 ShowState::Show
@@ -2158,7 +2805,25 @@ impl Controller {
                 }
                 _ => native.bounds,
             };
-            if let Some((_, monitor, scale, placed)) = owner {
+            if native.id == system_menu::WINDOW_ID {
+                bounds = native.bounds;
+            } else if native.is_menu()
+                && let Some((_, _, root)) = self.tray.menu().filter(|(pid, ..)| *pid == native.pid)
+            {
+                entry.monitor = self.layout.primary;
+                entry.scale = self.layout.scale(entry.monitor);
+                let primary = &self.layout.monitors[entry.monitor];
+                let primary = Bounds {
+                    x: primary.left,
+                    y: primary.top,
+                    width: primary.right.abs_diff(primary.left) + 1,
+                    height: primary.bottom.abs_diff(primary.top) + 1,
+                };
+                let area = self.client_area.map_or(primary, |area| area.fit_inside(primary));
+                bounds = self
+                    .tray
+                    .place_menu(area, entry.scale.rect(root), entry.scale.rect(bounds));
+            } else if let Some((_, monitor, scale, placed)) = owner {
                 entry.monitor = monitor;
                 entry.scale = scale;
                 bounds = placed;
@@ -2188,14 +2853,18 @@ impl Controller {
                                 .client_status
                                 .is_some_and(|s| s.flags & ClientStatusPdu::ALLOW_LOCAL_MOVE_SIZE != 0))
             }) {
-                if grab.kind != Some(MoveSizeType::Move) {
-                    entry.retire_stream();
-                    bounds = grab
-                        .resize_at(self.layout.point(self.client_pointer))
-                        .fit_inside(self.layout.desktop);
-                }
-                if !grab.forwarded_motion {
-                    continue;
+                if let Some(preview) = grab.keyboard_preview {
+                    bounds = preview;
+                } else {
+                    if grab.kind != Some(MoveSizeType::Move) {
+                        entry.retire_stream();
+                        bounds = grab
+                            .resize_at(self.layout.point(self.client_pointer))
+                            .fit_inside(self.layout.desktop);
+                    }
+                    if !grab.forwarded_motion {
+                        continue;
+                    }
                 }
             }
             if !properties_changed && entry.displayed == bounds && !finishing {
@@ -2222,14 +2891,36 @@ impl Controller {
             entry.native = native.clone();
             entry.owner = owner;
             entry.announced = Some(show_state);
+            let required = ClientStatusPdu::ALLOW_LOCAL_MOVE_SIZE | ClientStatusPdu::WINDOW_RESIZE_MARGIN;
+            entry.resize_margin = self
+                .client_status
+                .filter(|s| {
+                    s.flags & required == required && !native.is_popup() && native.id != test_pattern::WINDOW_ID
+                })
+                .map(|_| {
+                    if show_state == ShowState::Show {
+                        entry.scale.length(4)
+                    } else {
+                        0
+                    }
+                });
             orders.push(window_state_order(entry, is_new, properties_changed));
             if is_new
                 && !native.is_popup()
                 && self
                     .client_status
                     .is_some_and(|status| status.flags & ClientStatusPdu::SUPPRESS_ICON_ORDERS == 0)
-                && let Some([small, large]) = self.apps.get(&native.pid).and_then(|app| app.icons.as_ref())
+                && let Some([small, large, hidpi]) = self.apps.get(&native.pid).and_then(|app| app.icons.as_ref())
             {
+                let (small, large) = if entry.scale.percent() >= 150
+                    && self
+                        .client_status
+                        .is_some_and(|s| s.flags & ClientStatusPdu::HIGH_DPI_ICONS != 0)
+                {
+                    (large, hidpi)
+                } else {
+                    (small, large)
+                };
                 for (big, icon) in [(false, small), (true, large)] {
                     orders.push(WindowingOrder::Window(WindowOrder {
                         window_id: entry.rail_id,
@@ -2244,24 +2935,84 @@ impl Controller {
             }
         }
 
+        for window in self
+            .windows
+            .values_mut()
+            .filter(|w| w.announced.is_some() && !w.native.is_popup())
+        {
+            let badge = self.tray.badges.get(&window.native.pid);
+            if window.badge.as_ref() == badge {
+                continue;
+            }
+            if let Some(label) = badge {
+                let icon = match native::menu::badge_icon(label) {
+                    Ok(icon) => icon,
+                    Err(error) => {
+                        warn!(%error, "Could not render Dock badge");
+                        continue;
+                    }
+                };
+                orders.push(WindowingOrder::Window(WindowOrder {
+                    window_id: window.rail_id,
+                    is_new: false,
+                    body: WindowOrderBody::Icon(WindowIcon {
+                        big: false,
+                        overlay: true,
+                        icon: IconSource::Icon(icon),
+                    }),
+                }));
+            }
+            debug!(
+                window_id = window.rail_id,
+                present = badge.is_some(),
+                "Updating taskbar overlay"
+            );
+            window.badge = badge.cloned();
+            orders.push(WindowingOrder::Window(WindowOrder {
+                window_id: window.rail_id,
+                is_new: false,
+                body: WindowOrderBody::State(Box::new(WindowState {
+                    overlay_description: badge.cloned(),
+                    icon_overlay_null: badge.is_none(),
+                    ..WindowState::default()
+                })),
+            }));
+        }
+
+        let lost_grab = self.grab.as_ref().is_some_and(|g| {
+            self.rail_window(g.window)
+                .is_none_or(|w| w.native.minimized || w.cloaked())
+        });
+        if lost_grab && self.input.pressed_buttons != 0 {
+            // UNTESTED: Hide the app mid-drag and verify the mouse button is released on the Mac.
+            // Otherwise the next motion can drag over another application.
+            self.input = InputState::default();
+        }
         // A quick drag can end before its first geometry poll.
-        if self.input.pressed_buttons & Button::Left.bit() == 0
-            && self.grab.as_ref().is_none_or(|g| !g.local || g.released)
-            || self
-                .grab
-                .as_ref()
-                .is_some_and(|g| self.rail_window(g.window).is_none_or(|w| w.native.minimized))
+        if lost_grab
+            || self.input.pressed_buttons & Button::Left.bit() == 0
+                && self.grab.as_ref().is_some_and(|g| !g.local || g.released)
         {
             self.end_local_move();
             self.grab = None;
         }
-        let ids: Vec<_> = topmost_first_window_ids(current)
+        let mut ids: Vec<_> = topmost_first_window_ids(current)
             .into_iter()
             .filter_map(|id| self.windows.get(&id).map(|window| window.rail_id))
             .collect();
+        if let Some(marker) = self.marker {
+            ids.insert(if self.local_focus { 0 } else { ids.len() }, marker);
+        }
         let active = current
             .iter()
-            .find(|window| !window.minimized)
+            .find(|window| {
+                !self.local_focus
+                    && window.id != system_menu::WINDOW_ID
+                    && self
+                        .windows
+                        .get(&window.id)
+                        .is_some_and(|w| !w.native.minimized && !w.cloaked())
+            })
             .and_then(|native| self.windows.get(&native.id))
             .map_or(MonitoredDesktop::NO_ACTIVE_WINDOW, |window| window.rail_id);
         if !self.desktop_hooked || ids != self.z_order || active != self.active_window {
@@ -2324,7 +3075,10 @@ impl Controller {
         let now = Instant::now();
         let mut bytes = 0;
         for (&id, window) in &mut self.windows {
-            if window.native.minimized || id == test_pattern::WINDOW_ID {
+            if window.native.minimized
+                || window.cloaked()
+                || matches!(id, test_pattern::WINDOW_ID | system_menu::WINDOW_ID)
+            {
                 continue;
             }
             anyhow::ensure!(allowed, "window {id}: Screen Recording permission lost");
@@ -2372,7 +3126,7 @@ impl Controller {
     }
 
     fn update_pixels(&mut self) {
-        let captures = self
+        let captures: anyhow::Result<Vec<_>> = self
             .windows
             .values_mut()
             .filter(|w| w.needs_capture(&self.input, self.grab.as_ref()))
@@ -2390,6 +3144,15 @@ impl Controller {
                 Some(Ok(frame))
             })
             .collect();
+        let captures = captures.and_then(|mut frames| {
+            if let Some(menu) = &mut self.system_menu
+                && let Some(window) = self.windows.get_mut(&system_menu::WINDOW_ID)
+                && let Some(frame) = menu.capture(window)?
+            {
+                frames.push(frame);
+            }
+            Ok(frames)
+        });
         self.finish_capture(Instant::now(), captures);
     }
 
@@ -2435,7 +3198,7 @@ impl Controller {
         }
         if let Some(pattern) = &self.test_pattern
             && !pattern.minimized()
-            && self.windows.contains_key(&test_pattern::WINDOW_ID)
+            && self.windows.get(&test_pattern::WINDOW_ID).is_some_and(|w| !w.cloaked())
         {
             captures.insert(0, pattern.render());
         }
@@ -2728,6 +3491,9 @@ fn window_state_order(window: &RemoteWindow, is_new: bool, properties_changed: b
         bottom: u16::try_from(bounds.height).unwrap_or(u16::MAX),
     };
     let popup = native.is_popup();
+    let margins = window
+        .resize_margin
+        .map(|size| ResizeMargins { start: size, end: size });
     // TitleInfo allows 520 bytes of UTF-16; keep the full native title for Accessibility matching.
     let title = properties_changed.then(|| {
         let mut units = 0;
@@ -2755,6 +3521,8 @@ fn window_state_order(window: &RemoteWindow, is_new: bool, properties_changed: b
             title,
             client_offset: Some(offset),
             client_area_size: Some(size),
+            resize_margin_x: margins,
+            resize_margin_y: margins,
             window_offset: Some(offset),
             client_delta: Some(WindowPoint { x: 0, y: 0 }),
             window_size: Some(size),
@@ -2798,7 +3566,7 @@ mod tests {
     use super::*;
     use crate::native::menu::MenuItem;
 
-    fn controller() -> Controller {
+    pub(super) fn controller() -> Controller {
         let config = Config {
             bind: ([127, 0, 0, 1], 0).into(),
             cert: Default::default(),
@@ -2839,6 +3607,37 @@ mod tests {
         let keys = &controller.input.pressed_keys;
         let german = controller.keyboard_layout.as_mut().unwrap();
         assert_eq!(german.translate(keys, 42, y).as_deref(), Some("Z"));
+        // oracle: spec MS-RDPERP §2.2.2.10.1 Language Profile Information PDU
+        let mut profile = ironrdp_rail::LanguageImeInfoPdu {
+            profile_type: ironrdp_rail::LanguageProfileType::KeyboardLayout,
+            language_id: 0x0409,
+            language_profile_clsid: ironrdp_rail::RailGuid::NULL,
+            profile_guid: ironrdp_rail::RailGuid::NULL,
+            keyboard_layout: 0x0409,
+        };
+        controller.on_rail(RailPdu::LanguageImeInfo(profile)).await;
+        let unchanged = controller.keyboard_layout.as_mut().unwrap();
+        assert_eq!(
+            unchanged.translate(&controller.input.pressed_keys, 42, y).as_deref(),
+            Some("Z")
+        );
+        controller
+            .handle(ControllerEvent::Capabilities {
+                generation: 1,
+                rail: RailSupportLevel::LANGUAGE_IME_SYNC_SUPPORTED,
+            })
+            .await;
+        controller.on_rail(RailPdu::LanguageImeInfo(profile)).await;
+        let us = controller.keyboard_layout.as_mut().unwrap();
+        assert_eq!(
+            us.translate(&controller.input.pressed_keys, 42, y).as_deref(),
+            Some("Y")
+        );
+        profile.profile_type = ironrdp_rail::LanguageProfileType::InputProcessor;
+        controller.on_rail(RailPdu::LanguageImeInfo(profile)).await;
+        assert!(controller.keyboard_layout.is_none());
+        controller.handle(layout()).await;
+        assert!(controller.keyboard_layout.is_some());
         controller.adopt(2);
         controller.handle(layout()).await;
         assert!(controller.keyboard_layout.is_none());
@@ -2923,6 +3722,323 @@ mod tests {
         let clicked = controller.test_pattern.as_ref().unwrap().render();
         controller.on_keyboard(KeyboardEvent::UnicodePressed(65));
         assert!(controller.test_pattern.unwrap().render().bgra != clicked.bgra);
+    }
+
+    // oracle: spec MS-RDPERP §3.3.5.2.1.1 and §3.3.5.2.10.1 Sending Power Display Request PDU
+    #[tokio::test]
+    async fn display_request_reports_the_initial_state_only_to_supporting_clients() {
+        let (mut controller, _, mut events) = connected_controller();
+        controller.desktop_synchronized();
+        controller.poll(false).await;
+        assert!(events.try_recv().is_err());
+        controller
+            .on_rail(RailPdu::ClientStatus(ClientStatusPdu {
+                flags: ClientStatusPdu::POWER_DISPLAY_REQUEST,
+            }))
+            .await;
+        controller.poll(false).await;
+        let ServerEvent::StaticChannelWithCompletion { payload, .. } = events.try_recv().expect("power state") else {
+            panic!("expected RAIL response");
+        };
+        assert_eq!(
+            decode::<RailPdu>(&payload).unwrap(),
+            RailPdu::PowerDisplayRequest(ironrdp_rail::PowerDisplayRequestPdu { active: false })
+        );
+    }
+
+    // oracle: spec MS-RDPERP §3.3.5.2.5.1 Processing Activate PDU
+    #[tokio::test]
+    async fn deactivation_without_a_marker_stops_keyboard_input_until_reactivation() {
+        let mut controller = controller();
+        controller.test_pattern = Some(TestPattern::new());
+        let current = [controller.test_pattern.as_ref().unwrap().native_window()];
+        controller.window_orders(&current);
+        controller.desktop_synchronized();
+        let window_id = controller.active_window;
+        let activate = |enabled| RailPdu::Activate(ironrdp_rail::ActivatePdu { window_id, enabled });
+        let before = controller.test_pattern.as_ref().unwrap().render().bgra;
+        controller.on_rail(activate(false)).await;
+        controller.on_keyboard(KeyboardEvent::UnicodePressed(65));
+        assert!(controller.test_pattern.as_ref().unwrap().render().bgra == before);
+        controller.on_rail(activate(true)).await;
+        controller.on_keyboard(KeyboardEvent::UnicodePressed(65));
+        assert!(controller.test_pattern.unwrap().render().bgra != before);
+    }
+
+    // oracle: spec MS-RDPERP §3.2.5.2.9.2 Processing Z-Order Sync Information PDU
+    #[tokio::test]
+    async fn activating_a_local_app_moves_the_marker_ahead_of_remote_windows() {
+        let (mut controller, _, mut events) = connected_controller();
+        controller
+            .on_rail(RailPdu::ClientStatus(ClientStatusPdu {
+                flags: ClientStatusPdu::Z_ORDER_SYNC,
+            }))
+            .await;
+        let ServerEvent::StaticChannelWithCompletion { payload, .. } = events.try_recv().expect("Z-order response")
+        else {
+            panic!("missing marker");
+        };
+        let RailPdu::ZOrderSync(marker) = decode::<RailPdu>(&payload).unwrap() else {
+            panic!("wrong reply")
+        };
+        let current = [window(44, 0)];
+        controller.window_orders(&current);
+        controller.desktop_synchronized();
+        controller
+            .on_rail(RailPdu::Activate(ironrdp_rail::ActivatePdu {
+                window_id: marker.window_id_marker,
+                enabled: false,
+            }))
+            .await;
+        let orders = controller.window_orders(&current);
+        let [WindowingOrder::Desktop(DesktopOrder::ActivelyMonitored(d))] = orders.as_slice() else {
+            panic!("expected desktop order")
+        };
+        assert_eq!(
+            d.z_order.as_deref(),
+            Some([marker.window_id_marker, controller.windows[&44].rail_id].as_slice())
+        );
+        assert_eq!(d.active_window_id, Some(MonitoredDesktop::NO_ACTIVE_WINDOW));
+    }
+
+    // oracle: spec MS-RDPERP §3.3.5.2.9.1 and §3.2.5.2.10.1 Window Cloak State Change PDU
+    #[tokio::test]
+    async fn cloak_disables_hit_testing_without_deleting_or_echoing_the_window() {
+        let (mut controller, _, mut events) = connected_controller();
+        let current = [window(42, 0)];
+        controller.window_orders(&current);
+        controller.desktop_synchronized();
+        let window_id = controller.window_at(0, 0).unwrap().rail_id;
+        let cloak = |cloaked| RailPdu::Cloak(ironrdp_rail::CloakPdu { window_id, cloaked });
+        // oracle: spec MS-RDPERP §2.2.2.12.1 Window Cloak State Change PDU
+        controller.on_rail(cloak(true)).await;
+        assert_eq!(controller.window_at(0, 0).unwrap().rail_id, window_id);
+        controller.client_rail = RailSupportLevel::WINDOW_CLOAKING_SUPPORTED;
+        controller.on_rail(cloak(true)).await;
+        assert!(!controller.window_orders(&current).iter().any(|order| matches!(
+            order,
+            WindowingOrder::Window(WindowOrder {
+                body: WindowOrderBody::Deleted,
+                ..
+            })
+        )));
+        assert!(controller.window_at(0, 0).is_none());
+        controller.on_rail(cloak(false)).await;
+        controller.window_orders(&current);
+        assert_eq!(controller.window_at(0, 0).unwrap().rail_id, window_id);
+        assert!(events.try_recv().is_err());
+    }
+
+    // oracle: spec MS-RDPERP §3.3.5.2.9.2 Sending Window Cloak State Change PDU
+    #[tokio::test]
+    async fn hiding_an_application_preserves_the_window_only_for_bidirectional_clients() {
+        let (mut controller, _, _) = connected_controller();
+        let mut current = vec![window(42, 0)];
+        controller.window_orders(&current);
+        controller.desktop_synchronized();
+        let window_id = controller.active_window;
+        controller.client_status = Some(ClientStatusPdu {
+            flags: ClientStatusPdu::BIDIRECTIONAL_CLOAK,
+        });
+        current[0].minimized = true;
+        let cloak = |cloaked| ironrdp_rail::CloakPdu { window_id, cloaked };
+        assert_eq!(controller.sync_hidden_apps(&mut current, &[1]), [cloak(true)]);
+        assert!(
+            controller
+                .window_orders(&current)
+                .iter()
+                .all(|o| matches!(o, WindowingOrder::Desktop(_)))
+        );
+        assert!(controller.window_at(0, 0).is_none());
+        assert!(controller.sync_hidden_apps(&mut current, &[1]).is_empty());
+        current[0].minimized = false;
+        assert_eq!(controller.sync_hidden_apps(&mut current, &[]), [cloak(false)]);
+        controller.window_orders(&current);
+        assert_eq!(controller.window_at(0, 0).unwrap().rail_id, window_id);
+
+        controller.client_status = Some(ClientStatusPdu { flags: 0 });
+        current[0].minimized = true;
+        assert!(controller.sync_hidden_apps(&mut current, &[1]).is_empty());
+        assert!(controller.window_orders(&current).iter().any(|o| matches!(
+            o,
+            WindowingOrder::Window(WindowOrder { window_id: id, body: WindowOrderBody::Deleted, .. }) if *id == window_id
+        )));
+    }
+
+    // oracle: spec MS-RDPERP §3.3.5.2.6.5 Processing Window Snap PDU
+    #[tokio::test]
+    async fn snapping_between_halves_preserves_the_unsnapped_window() {
+        let mut controller = controller();
+        controller.layout = Layout::single(1440, 900, Scale::ONE);
+        controller.test_pattern = Some(TestPattern::new());
+        let window = controller.test_pattern.as_ref().unwrap().native_window();
+        controller.window_orders(core::slice::from_ref(&window));
+        controller.desktop_synchronized();
+        let window_id = controller.windows[&window.id].rail_id;
+        for left in [0, 720] {
+            controller
+                .on_rail(RailPdu::SnapArrange(ironrdp_rail::SnapArrangePdu {
+                    window_id,
+                    rectangle: ironrdp_rail::Rectangle {
+                        left,
+                        top: 0,
+                        right: left + 720,
+                        bottom: 864,
+                    },
+                }))
+                .await;
+            let snapped = controller.test_pattern.as_ref().unwrap().native_window();
+            assert_eq!(
+                snapped.bounds,
+                Bounds {
+                    x: i32::from(left),
+                    y: 0,
+                    width: 720,
+                    height: 864
+                }
+            );
+            controller.window_orders(&[snapped]);
+        }
+        controller
+            .on_rail(RailPdu::SystemCommand(ironrdp_rail::SystemCommandPdu {
+                window_id,
+                command: SystemCommand::Restore,
+            }))
+            .await;
+        assert_eq!(controller.test_pattern.unwrap().native_window().bounds, window.bounds);
+    }
+
+    // oracle: spec MS-RDPERP §2.2.2.4.1 SPI_SETMOUSEBUTTONSWAP
+    #[tokio::test]
+    async fn swapped_primary_click_completes_even_if_the_preference_changes_mid_click() {
+        let mut controller = controller();
+        controller.layout = Layout::single(1440, 900, Scale::ONE);
+        controller.test_pattern = Some(TestPattern::new());
+        let window = controller.test_pattern.as_ref().unwrap().native_window();
+        controller.window_orders(&[window]);
+        controller.desktop_synchronized();
+        controller.show_system_menu(controller.active_window, Some((160, 190)));
+        for pressed in [true, false] {
+            controller
+                .on_rail(RailPdu::ClientSystemParameters(
+                    ironrdp_rail::ClientSystemParametersPdu {
+                        parameter: ClientSystemParameter::MouseButtonSwap(pressed),
+                    },
+                ))
+                .await;
+            controller
+                .handle(ControllerEvent::Mouse(
+                    MouseEvent::Button {
+                        button: MouseButton::Right,
+                        pressed,
+                        x: 200,
+                        y: 274,
+                    },
+                    Instant::now(),
+                ))
+                .await;
+        }
+        assert!(controller.test_pattern.unwrap().minimized());
+    }
+
+    // oracle: spec MS-RDPERP §2.2.2.6.2 Client System Menu PDU and §3.3.5.2.5.2
+    #[tokio::test]
+    async fn system_menu_opens_at_the_requested_point_and_escape_dismisses_it() {
+        let mut controller = controller();
+        controller.layout = Layout::single(1440, 900, Scale::ONE);
+        controller.test_pattern = Some(TestPattern::new());
+        let window = controller.test_pattern.as_ref().unwrap().native_window();
+        controller.window_orders(&[window]);
+        controller.desktop_synchronized();
+        let window_id = controller.window_at(130, 130).unwrap().rail_id;
+        controller
+            .on_rail(RailPdu::SystemMenu(ironrdp_rail::SystemMenuPdu {
+                window_id,
+                left: 160,
+                top: 190,
+            }))
+            .await;
+        let current = [controller.test_pattern.as_ref().unwrap().native_window()];
+        let orders = controller.window_orders(&current);
+        let Some(WindowingOrder::Window(WindowOrder {
+            is_new: true,
+            body: WindowOrderBody::State(state),
+            ..
+        })) = orders.first()
+        else {
+            panic!("missing system menu");
+        };
+        assert_eq!(state.owner_window_id, Some(window_id));
+        assert_eq!(state.window_offset, Some(WindowPoint { x: 160, y: 190 }));
+        // oracle: spec MS-RDPERP §2.2.1.3.3.2.1 ActiveWindowId identifies the active server window.
+        assert_eq!(controller.active_window, window_id);
+        controller
+            .handle(ControllerEvent::Keyboard(KeyboardEvent::Pressed {
+                code: 1,
+                extended: false,
+                extended1: false,
+            }))
+            .await;
+        controller.window_orders(&current);
+        assert_eq!(controller.window_at(160, 190).unwrap().rail_id, window_id);
+    }
+
+    // oracle: reference Windows 11 mstsc forwards Alt+Space as key events instead of SC_KEYMENU.
+    #[tokio::test]
+    async fn windows_shortcuts_open_the_window_menu_from_raw_alt_space() {
+        let mut controller = controller();
+        Arc::get_mut(&mut controller.config).unwrap().windows_shortcuts = true;
+        controller.test_pattern = Some(TestPattern::new());
+        let current = [controller.test_pattern.as_ref().unwrap().native_window()];
+        controller.window_orders(&current);
+        controller.desktop_synchronized();
+        for code in [0x38, 0x39] {
+            controller
+                .handle(ControllerEvent::Keyboard(KeyboardEvent::Pressed {
+                    code,
+                    extended: false,
+                    extended1: false,
+                }))
+                .await;
+        }
+        let orders = controller.window_orders(&current);
+        assert!(
+            orders
+                .iter()
+                .any(|order| matches!(order, WindowingOrder::Window(WindowOrder { is_new: true, .. })))
+        );
+        // oracle: reference English Windows system menu, Alt+Space then N minimizes the window.
+        controller
+            .handle(ControllerEvent::Keyboard(KeyboardEvent::Pressed {
+                code: 0x31,
+                extended: false,
+                extended1: false,
+            }))
+            .await;
+        assert!(controller.test_pattern.unwrap().minimized());
+    }
+
+    // oracle: reference mstsc sends two left Alt presses before F4 when the document regains focus.
+    #[tokio::test]
+    async fn repeated_alt_does_not_lose_the_close_shortcut() {
+        let mut controller = controller();
+        Arc::get_mut(&mut controller.config).unwrap().windows_shortcuts = true;
+        controller.test_pattern = Some(TestPattern::new());
+        let window = controller.test_pattern.as_ref().unwrap().native_window();
+        controller.window_orders(&[window]);
+        controller.desktop_synchronized();
+        let press = |code| KeyboardEvent::Pressed {
+            code,
+            extended: false,
+            extended1: false,
+        };
+        controller.handle(ControllerEvent::Keyboard(press(0x38))).await;
+        let alt = controller.input.keyboard(press(0x38)).unwrap();
+        controller.input.pressed_keys.record(alt, false);
+        controller.handle(ControllerEvent::Keyboard(press(0x38))).await;
+        controller.handle(ControllerEvent::Keyboard(press(0x3E))).await;
+        controller.input.pressed_keys = PressedKeys::default();
+        assert!(controller.test_pattern.is_none());
     }
 
     // oracle: spec MS-RDPERP §2.2.2.6.3 Client System Command PDU and §2.2.1.3.1.2.1 New or Existing Window
@@ -3313,7 +4429,7 @@ mod tests {
     #[tokio::test]
     async fn reconnect_respects_the_new_clients_icon_preference() {
         let mut controller = controller();
-        let icons = [16u16, 32].map(|size| IconInfo {
+        let icons = [16u16, 32, 48].map(|size| IconInfo {
             cache_entry: IconInfo::NO_CACHE_ENTRY,
             cache_id: IconInfo::NO_CACHE_ID,
             bpp: 32,
@@ -3364,6 +4480,35 @@ mod tests {
                 })
                 .collect()
         }
+    }
+
+    // oracle: spec MS-RDPERP §2.2.1.3.1.2.1 and §2.2.1.3.1.2.2 Window Icon
+    #[test]
+    fn dock_badge_is_an_overlay_on_the_document_not_its_popups() {
+        let mut controller = controller();
+        let windows = [window(1, 0), window(2, 1)];
+        controller.window_orders(&windows);
+        controller.desktop_synchronized();
+        let id = controller.windows[&1].rail_id;
+        controller.tray.badges.insert(1, "12".into());
+        let orders = controller.window_orders(&windows);
+        let [WindowingOrder::Window(icon), WindowingOrder::Window(description)] = orders.as_slice() else {
+            panic!("expected one overlay and description");
+        };
+        assert_eq!((icon.window_id, description.window_id), (id, id));
+        assert!(matches!(
+            icon.body,
+            WindowOrderBody::Icon(WindowIcon { overlay: true, .. })
+        ));
+        assert!(
+            matches!(&description.body, WindowOrderBody::State(s) if s.overlay_description.as_deref() == Some("12"))
+        );
+        assert!(controller.window_orders(&windows).is_empty());
+        controller.tray.badges.clear();
+        let orders = controller.window_orders(&windows);
+        assert!(matches!(orders.as_slice(), [WindowingOrder::Window(WindowOrder {
+            window_id, body: WindowOrderBody::State(s), ..
+        })] if *window_id == id && s.icon_overlay_null));
     }
 
     // oracle: spec MS-RDPERP §2.2.1.3.1.2.1 New or Existing Window (TitleInfo)
@@ -3820,6 +4965,94 @@ mod tests {
         assert_eq!(hit, Some((240, 65)));
     }
 
+    // oracle: reference WindowServer briefly stretched a minimizing document to 883x343 on its way to the Dock.
+    #[tokio::test]
+    async fn minimizing_does_not_resize_the_client_to_a_dock_frame() {
+        let mut controller = controller();
+        controller.test_pattern = Some(TestPattern::new());
+        let mut frame = controller.test_pattern.as_ref().unwrap().native_window();
+        controller.window_orders(core::slice::from_ref(&frame));
+        controller.desktop_synchronized();
+        controller
+            .on_rail(RailPdu::SystemCommand(ironrdp_rail::SystemCommandPdu {
+                window_id: controller.active_window,
+                command: SystemCommand::Minimize,
+            }))
+            .await;
+        frame.bounds.width = 883;
+        frame.bounds.height = 343;
+        assert!(controller.window_orders(&[frame]).is_empty());
+        let minimized = controller.test_pattern.as_ref().unwrap().native_window();
+        let orders = controller.window_orders(&[minimized]);
+        assert!(orders.iter().any(|order| matches!(
+            order,
+            WindowingOrder::Window(WindowOrder { body: WindowOrderBody::State(state), .. })
+                if state.show_state == Some(ShowState::Minimized)
+        )));
+        // oracle: reference mstsc sends Activate before Restore, while the document is still in the Dock.
+        controller
+            .on_rail(RailPdu::Activate(ironrdp_rail::ActivatePdu {
+                window_id: controller.windows[&test_pattern::WINDOW_ID].rail_id,
+                enabled: true,
+            }))
+            .await;
+        assert!(controller.test_pattern.as_ref().unwrap().minimized());
+    }
+
+    // oracle: reference AppKit restored a 496x332 document while WindowServer reported intermediate Dock frames.
+    #[test]
+    fn restoring_a_document_does_not_publish_the_dock_animation() {
+        let mut controller = controller();
+        controller.layout = Layout::single(1728, 911, Scale::ONE);
+        let mut doc = window(42, 0);
+        doc.bounds = Bounds {
+            x: 100,
+            y: 314,
+            width: 496,
+            height: 332,
+        };
+        controller.window_orders(core::slice::from_ref(&doc));
+        controller.desktop_synchronized();
+        let mut minimized = doc.clone();
+        minimized.minimized = true;
+        controller.window_orders(&[minimized]);
+        for (width, height) in [(61, 48), (1106, 333), (1064, 333)] {
+            let mut frame = doc.clone();
+            frame.bounds.width = width;
+            frame.bounds.height = height;
+            assert!(controller.window_orders(&[frame]).is_empty());
+        }
+        let orders = controller.window_orders(&[doc]);
+        assert!(orders.iter().any(|order| matches!(
+            order,
+            WindowingOrder::Window(WindowOrder { body: WindowOrderBody::State(state), .. })
+                if state.show_state == Some(ShowState::Show)
+                    && state.window_size == Some(WindowSize { width: 496, height: 332 })
+        )));
+    }
+
+    // oracle: reference mstsc restored a 480x332-point document at (100, 314) after maximizing to 1728x685.
+    #[test]
+    fn intermediate_maximized_size_does_not_pin_the_restored_window_to_the_edge() {
+        let mut controller = controller();
+        controller.layout = Layout::single(1728, 911, Scale::ONE);
+        let mut doc = window(42, 0);
+        doc.bounds = Bounds {
+            x: 100,
+            y: 314,
+            width: 480,
+            height: 332,
+        };
+        controller.window_orders(core::slice::from_ref(&doc));
+        let original = controller.windows[&42].displayed;
+        let mut intermediate = doc.clone();
+        intermediate.bounds.width = 1728;
+        intermediate.bounds.height = 685;
+        controller.window_orders(&[intermediate]);
+        controller.window_orders(&[doc]);
+        assert_eq!(controller.windows[&42].displayed, original);
+    }
+
     // oracle: reference mstsc dragged a 620x430 TextEdit window to the corner of a 3456x1816 work area.
     #[tokio::test]
     async fn client_drag_survives_native_edge_correction() {
@@ -3894,6 +5127,119 @@ mod tests {
             panic!("missing application move");
         };
         assert_eq!(state.window_offset, Some(WindowPoint { x: 350, y: 160 }));
+    }
+
+    // oracle: reference mstsc forwards arrows and Enter instead of completing KeyMove with a Window Move PDU.
+    #[tokio::test]
+    async fn forwarded_keys_finish_a_keyboard_move_and_cancel_a_resize() {
+        let (mut controller, _, mut events) = connected_controller();
+        controller.layout = Layout::single(1440, 900, Scale::ONE);
+        controller.client_status = Some(ClientStatusPdu {
+            flags: ClientStatusPdu::ALLOW_LOCAL_MOVE_SIZE,
+        });
+        controller.test_pattern = Some(TestPattern::new());
+        let window = controller.test_pattern.as_ref().unwrap().native_window();
+        controller.window_orders(core::slice::from_ref(&window));
+        controller.desktop_synchronized();
+        let window_id = controller.windows[&window.id].rail_id;
+        let command = |command| RailPdu::SystemCommand(ironrdp_rail::SystemCommandPdu { window_id, command });
+        let key = |code| {
+            ControllerEvent::Keyboard(KeyboardEvent::Pressed {
+                code,
+                extended: code == 0x4D,
+                extended1: false,
+            })
+        };
+        controller.on_rail(command(SystemCommand::Move)).await;
+        controller.handle(key(0x4D)).await;
+        controller.handle(key(0x1C)).await;
+        let moved = controller.test_pattern.as_ref().unwrap().native_window();
+        controller.window_orders(core::slice::from_ref(&moved));
+        assert!(window.bounds.x < moved.bounds.x);
+        assert!(controller.grab.is_none());
+        while events.try_recv().is_ok() {}
+        controller.on_rail(command(SystemCommand::Size)).await;
+        controller.handle(key(0x4D)).await;
+        controller.window_orders(core::slice::from_ref(&moved));
+        assert!(moved.bounds.width < controller.windows[&window.id].displayed.width);
+        controller.handle(key(0x01)).await;
+        controller.window_orders(core::slice::from_ref(&moved));
+        assert_eq!(controller.windows[&window.id].displayed, moved.bounds);
+        assert!(controller.grab.is_none());
+    }
+
+    // oracle: spec MS-RDPERP §3.2.5.1.6 and §2.2.2.7.4 include the margins only in the client rectangle.
+    #[tokio::test]
+    async fn negotiated_resize_border_starts_a_local_resize_without_growing_the_window() {
+        let (mut controller, _, mut events) = connected_controller();
+        controller.layout = Layout::single(1920, 1080, Scale::ONE);
+        controller.client_status = Some(ClientStatusPdu {
+            flags: ClientStatusPdu::ALLOW_LOCAL_MOVE_SIZE | ClientStatusPdu::WINDOW_RESIZE_MARGIN,
+        });
+        let mut doc = window(42, 0);
+        doc.bounds = Bounds {
+            x: 100,
+            y: 50,
+            width: 620,
+            height: 430,
+        };
+        let orders = controller.window_orders(core::slice::from_ref(&doc));
+        controller.desktop_synchronized();
+        let state = orders
+            .iter()
+            .find_map(|order| match order {
+                WindowingOrder::Window(WindowOrder {
+                    body: WindowOrderBody::State(state),
+                    ..
+                }) => Some(state),
+                _ => None,
+            })
+            .unwrap();
+        let margin = i16::try_from(state.resize_margin_x.unwrap().end).unwrap();
+        assert!(0 < margin);
+        assert_eq!(state.resize_margin_y, state.resize_margin_x);
+        assert_eq!(state.window_size.unwrap().width, 620);
+        controller.windows.get_mut(&42).unwrap().streaming = true;
+        controller
+            .handle(ControllerEvent::Mouse(
+                MouseEvent::Button {
+                    button: MouseButton::Left,
+                    pressed: true,
+                    x: 720,
+                    y: 480,
+                },
+                Instant::now(),
+            ))
+            .await;
+        let mut reply = || {
+            let ServerEvent::StaticChannelWithCompletion { payload, .. } = events.try_recv().unwrap() else {
+                panic!("expected local resize");
+            };
+            decode::<RailPdu>(&payload).unwrap()
+        };
+        assert!(matches!(reply(), RailPdu::MinMaxInfo(_)));
+        let RailPdu::LocalMoveSize(start) = reply() else {
+            panic!("missing resize start")
+        };
+        assert!(start.is_start);
+        assert_eq!(start.move_size_type, MoveSizeType::BottomRight);
+        controller
+            .on_rail(RailPdu::WindowMove(ironrdp_rail::WindowMovePdu {
+                window_id: start.window_id,
+                rectangle: ironrdp_rail::Rectangle {
+                    left: 100 - margin,
+                    top: 50 - margin,
+                    right: 720 + margin,
+                    bottom: 480 + margin,
+                },
+            }))
+            .await;
+        controller.window_orders(core::slice::from_ref(&doc));
+        assert_eq!(controller.windows[&42].displayed, doc.bounds);
+        assert!(matches!(
+            reply(),
+            RailPdu::LocalMoveSize(LocalMoveSizePdu { is_start: false, .. })
+        ));
     }
 
     // oracle: spec MS-RDPERP §3.2.5.2.7.3 and §3.3.5.2.6.3 (Window Move ends a local gesture).
@@ -4666,7 +6012,7 @@ mod tests {
         );
     }
 
-    fn window(id: u32, layer: i64) -> NativeWindow {
+    pub(super) fn window(id: u32, layer: i64) -> NativeWindow {
         NativeWindow {
             id,
             pid: 1,
