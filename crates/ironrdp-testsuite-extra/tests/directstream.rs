@@ -32,7 +32,9 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 
 const LOOPBACK: &str = "127.0.0.1:0";
 pub(crate) const DEADLINE: Duration = Duration::from_secs(10);
@@ -880,14 +882,24 @@ async fn assert_read_ends(channel: &mut SessionChannel, code: u32, disconnect_re
 /// Trouter `surl` of the loopback calling service.
 const SURL: &str = "https://trouter.test/v4/f/conn";
 
-/// A calling service on loopback: its Trouter WebSocket runs over an in-memory stream, and its conversation endpoint
+/// What the loopback calling service does once the call started.
+enum ServiceEvent {
+    /// Posts this body to the call leg's `end` callback.
+    CallEnd(String),
+    /// Posts this body to the conversation's `conversationEnd` callback.
+    ConversationEnd(String),
+    /// Drops the Trouter connection without closing it, then describes the client's next connection with this `surl`.
+    DropTrouter(&'static str),
+}
+
+/// A calling service on loopback: its Trouter WebSockets run over in-memory streams, and its conversation endpoint
 /// answers one conversation request over TCP.
 struct LoopbackCallingService {
-    /// Bodies the service posts to the call leg's `end` callback, once the call started.
-    ends: mpsc::UnboundedSender<String>,
+    events: mpsc::UnboundedSender<ServiceEvent>,
     /// Completes with the session host's side of the data channel, when the service answered.
     conversation: JoinHandle<io::Result<Option<JoinHandle<io::Result<DataChannel>>>>>,
-    trouter: JoinHandle<io::Result<()>>,
+    /// Completes, once `events` closes, with the request target and `X-ConnectionAttempts` of each Trouter connection.
+    trouter: JoinHandle<io::Result<Vec<(String, String)>>>,
 }
 
 impl LoopbackCallingService {
@@ -964,35 +976,43 @@ impl LoopbackCallingService {
             Ok(host_task)
         });
 
-        let (ends, mut end_bodies) = mpsc::unbounded_channel::<String>();
+        let (events, mut service_events) = mpsc::unbounded_channel::<ServiceEvent>();
         let trouter = tokio::spawn(async move {
-            let stream = streams
-                .recv()
-                .await
-                .ok_or_else(|| io::Error::other("no Trouter connection"))?;
-            let mut socket = tokio_tungstenite::accept_async(stream)
-                .await
+            // The service keeps each connection for more than the hour after which the client stops returning to it.
+            let since_epoch = std::time::SystemTime::now()
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
                 .map_err(io::Error::other)?;
-            let description =
-                json!({"id": "conn", "surl": SURL, "reconnectUrl": "https://trouter.test/r", "ccid": "ccid"});
-            let connected = Frame::event(Some(1), CONNECTED_EVENT, &[description]);
-            socket
-                .send(Message::text(connected.encode()))
-                .await
-                .map_err(io::Error::other)?;
+            let expiry =
+                u64::try_from((since_epoch + Duration::from_secs(7200)).as_millis()).map_err(io::Error::other)?;
+            let mut handshakes = Vec::new();
+            let mut surl = SURL;
+            let description = |surl: &str, ccid: &str| json!({"id": "conn", "surl": surl, "reconnectUrl": "https://trouter.test/r", "ccid": ccid, "se": expiry});
+            let mut socket = accept_trouter(&mut handshakes, &mut streams, description(surl, "ccid")).await?;
             let call_id = call_id.await.map_err(io::Error::other)?;
             let mut request_id = 0;
             loop {
                 tokio::select! {
-                    body = end_bodies.recv() => {
-                        let Some(body) = body else {
-                            return Ok(());
+                    event = service_events.recv() => {
+                        let (path, body) = match event {
+                            None => return Ok(handshakes),
+                            Some(ServiceEvent::CallEnd(body)) => {
+                                (ngc::call_link_path(&call_id, ngc::END_CALLBACK), body)
+                            }
+                            Some(ServiceEvent::ConversationEnd(body)) => {
+                                (ngc::conversation_link_path(&call_id, ngc::CONVERSATION_END_CALLBACK), body)
+                            }
+                            Some(ServiceEvent::DropTrouter(next_surl)) => {
+                                drop(socket);
+                                surl = next_surl;
+                                socket = accept_trouter(&mut handshakes, &mut streams, description(surl, "ccid-2")).await?;
+                                continue;
+                            }
                         };
                         request_id += 1;
                         let request = json!({
                             "id": request_id,
                             "method": "POST",
-                            "url": format!("{SURL}/{}", ngc::call_link_path(&call_id, ngc::END_CALLBACK)),
+                            "url": format!("{surl}/{path}"),
                             "headers": {},
                             "body": body,
                         });
@@ -1008,7 +1028,7 @@ impl LoopbackCallingService {
                     // The client's responses are read and dropped.
                     message = socket.next() => {
                         if message.is_none() {
-                            return Ok(());
+                            return Ok(handshakes);
                         }
                     }
                 }
@@ -1019,12 +1039,43 @@ impl LoopbackCallingService {
         (
             signaling,
             Self {
-                ends,
+                events,
                 conversation,
                 trouter,
             },
         )
     }
+}
+
+/// Accepts the client's next Trouter connection and sends it `description`, recording the request target and
+/// `X-ConnectionAttempts` of its handshake.
+async fn accept_trouter(
+    handshakes: &mut Vec<(String, String)>,
+    streams: &mut mpsc::UnboundedReceiver<DuplexStream>,
+    description: Value,
+) -> io::Result<WebSocketStream<DuplexStream>> {
+    let stream = streams
+        .recv()
+        .await
+        .ok_or_else(|| io::Error::other("no Trouter connection"))?;
+    let mut socket = tokio_tungstenite::accept_hdr_async(stream, |request: &Request, response: Response| {
+        let attempts = request
+            .headers()
+            .get("X-ConnectionAttempts")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        handshakes.push((request.uri().to_string(), attempts));
+        Ok(response)
+    })
+    .await
+    .map_err(io::Error::other)?;
+    let connected = Frame::event(Some(1), CONNECTED_EVENT, &[description]);
+    socket
+        .send(Message::text(connected.encode()))
+        .await
+        .map_err(io::Error::other)?;
+    Ok(socket)
 }
 
 // oracle: reference Windows App 2.0.1750.0 DirectStream.dll and 2.0.1747.0 rdclientax.dll as recorded in crates/ironrdp-directstream/PROTOCOL.md §When the connection fails
@@ -1033,8 +1084,10 @@ impl LoopbackCallingService {
 async fn a_call_end_before_the_answer_fails_the_connection_with_the_mapped_reason() {
     let (mut signaling, service) = LoopbackCallingService::start(None).await;
     service
-        .ends
-        .send(json!({"callEnd": {"code": 480, "subCode": 10037, "phrase": "NoEndpointsRegistered"}}).to_string())
+        .events
+        .send(ServiceEvent::CallEnd(
+            json!({"callEnd": {"code": 480, "subCode": 10037, "phrase": "NoEndpointsRegistered"}}).to_string(),
+        ))
         .expect("calling service");
 
     let error = tokio::time::timeout(
@@ -1056,7 +1109,7 @@ async fn a_call_end_before_the_answer_fails_the_connection_with_the_mapped_reaso
         ConnectFailure::Closed(CloseReason::SessionTerminated(0x8453_0011))
     );
     assert_eq!(failure.disconnect_reason(), Some(0x110F));
-    drop(service.ends);
+    drop(service.events);
     service.trouter.await.expect("Trouter task").expect("Trouter");
 }
 
@@ -1066,11 +1119,148 @@ async fn a_call_end_before_the_answer_fails_the_connection_with_the_mapped_reaso
 async fn a_call_end_after_the_channel_opened_fails_its_reads_once_the_signalling_is_gone() {
     let host = identity();
     let (mut signaling, service) = LoopbackCallingService::start(Some(host.clone())).await;
-    let connection = tokio::time::timeout(
+    let (mut channel, _host_channel) = open_session(&mut signaling, &host, service.conversation).await;
+    // The client keeps only the connection.
+    drop(signaling);
+
+    service
+        .events
+        .send(ServiceEvent::CallEnd(
+            json!({"callEnd": {"code": 429, "subCode": 10110}}).to_string(),
+        ))
+        .expect("calling service");
+    assert_read_ends(&mut channel, 0x8453_0008, 0x80F).await;
+}
+
+// oracle: reference Windows App 2.0.1750.0 DirectStream.dll as recorded in crates/ironrdp-directstream/PROTOCOL.md §Trouter push channel
+// oracle: mutant dropped Trouter connection not reconnected; reconnection to the connect URL; reconnection under the first attempt number
+#[tokio::test]
+async fn a_call_end_after_the_trouter_connection_dropped_still_ends_the_session() {
+    let host = identity();
+    let (mut signaling, service) = LoopbackCallingService::start(Some(host.clone())).await;
+    let (mut channel, _host_channel) = open_session(&mut signaling, &host, service.conversation).await;
+    drop(signaling);
+
+    service
+        .events
+        .send(ServiceEvent::DropTrouter("https://trouter.test/v4/f/other"))
+        .expect("calling service");
+    service
+        .events
+        .send(ServiceEvent::CallEnd(
+            json!({"callEnd": {"code": 429, "subCode": 10110}}).to_string(),
+        ))
+        .expect("calling service");
+    assert_read_ends(&mut channel, 0x8453_0008, 0x80F).await;
+
+    drop(service.events);
+    let handshakes = service.trouter.await.expect("Trouter task").expect("Trouter");
+    assert_eq!(
+        handshakes,
+        [
+            ("/v3/c".to_owned(), "1".to_owned()),
+            ("/r?ccid=ccid".to_owned(), "2".to_owned())
+        ]
+    );
+}
+
+// oracle: reference Windows App 2.0.1750.0 DirectStream.dll and 2.0.1747.0 rdclientax.dll as recorded in crates/ironrdp-directstream/PROTOCOL.md §When the connection fails
+// oracle: mutant conversationEnd callback not taken for an end
+#[tokio::test]
+async fn a_conversation_end_before_the_answer_fails_the_connection_with_the_mapped_reason() {
+    let (mut signaling, service) = LoopbackCallingService::start(None).await;
+    service
+        .events
+        .send(ServiceEvent::ConversationEnd(
+            json!({"code": 410, "subCode": 3806, "phrase": "ConnectionMediaError"}).to_string(),
+        ))
+        .expect("calling service");
+
+    let error = tokio::time::timeout(
         DEADLINE,
         connect_session(
             &mut signaling,
-            session_config(Some(&host)),
+            session_config(None),
+            &identity(),
+            ConnectOptions::default(),
+        ),
+    )
+    .await
+    .expect("the connect ends")
+    .expect_err("the conversation ended");
+
+    let failure = ConnectFailure::from_io_error(&error).expect("typed failure");
+    assert_eq!(
+        failure,
+        ConnectFailure::Closed(CloseReason::SessionTerminated(0x8453_0006))
+    );
+    assert_eq!(failure.disconnect_reason(), Some(0x60F));
+}
+
+// oracle: reference Windows App 2.0.1750.0 DirectStream.dll and 2.0.1747.0 rdclientax.dll as recorded in crates/ironrdp-directstream/PROTOCOL.md §When the connection fails
+// oracle: mutant untyped error for an end that arrives while the session start waits for the answer
+#[tokio::test]
+async fn a_session_start_ended_while_waiting_for_the_answer_fails_with_the_mapped_reason() {
+    let (mut signaling, service) = LoopbackCallingService::start(None).await;
+    service
+        .events
+        .send(ServiceEvent::ConversationEnd(
+            json!({"code": 487, "subCode": 0}).to_string(),
+        ))
+        .expect("calling service");
+    signaling
+        .login(Some("8:client"), "ic3-token", "ring")
+        .await
+        .expect("login");
+
+    let request = StartSessionRequest {
+        target_id: "8:acs:host",
+        avd_properties: None,
+        offer: "v=0\r\n",
+    };
+    let error = tokio::time::timeout(DEADLINE, signaling.start_session(request))
+        .await
+        .expect("the session start ends")
+        .expect_err("the conversation ended");
+
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+    let failure = ConnectFailure::from_io_error(&error).expect("typed failure");
+    assert_eq!(
+        failure,
+        ConnectFailure::Closed(CloseReason::SessionTerminated(0x8453_0013))
+    );
+    assert_eq!(failure.disconnect_reason(), Some(0x130F));
+}
+
+// oracle: reference Windows App 2.0.1750.0 DirectStream.dll and 2.0.1747.0 rdclientax.dll as recorded in crates/ironrdp-directstream/PROTOCOL.md §When the connection fails
+// oracle: mutant conversationEnd callback not taken for an end
+#[tokio::test]
+async fn a_conversation_end_after_the_channel_opened_fails_its_reads_with_the_mapped_reason() {
+    let host = identity();
+    let (mut signaling, service) = LoopbackCallingService::start(Some(host.clone())).await;
+    let (mut channel, _host_channel) = open_session(&mut signaling, &host, service.conversation).await;
+
+    service
+        .events
+        .send(ServiceEvent::ConversationEnd(
+            json!({"code": 430, "subCode": 10065}).to_string(),
+        ))
+        .expect("calling service");
+    assert_read_ends(&mut channel, 0x8453_000E, 0xE0F).await;
+}
+
+/// Connects through the loopback calling service, checks that RDP bytes from the session host reach the client, and
+/// returns the client's channel and the host's, which must stay open.
+async fn open_session(
+    signaling: &mut Ic3Signaling,
+    host: &DtlsIdentity,
+    conversation: JoinHandle<io::Result<Option<JoinHandle<io::Result<DataChannel>>>>>,
+) -> (SessionChannel, DataChannel) {
+    let connection = tokio::time::timeout(
+        DEADLINE,
+        connect_session(
+            signaling,
+            session_config(Some(host)),
             &identity(),
             ConnectOptions::default(),
         ),
@@ -1078,10 +1268,7 @@ async fn a_call_end_after_the_channel_opened_fails_its_reads_once_the_signalling
     .await
     .expect("the connect ends")
     .expect("connected");
-    // The client keeps only the connection.
-    drop(signaling);
-    let mut host_channel = service
-        .conversation
+    let mut host_channel = conversation
         .await
         .expect("conversation task")
         .expect("conversation")
@@ -1095,10 +1282,5 @@ async fn a_call_end_after_the_channel_opened_fails_its_reads_once_the_signalling
     let mut received = [0u8; 3];
     channel.read_exact(&mut received).await.expect("read before the end");
     assert_eq!(&received, b"pdu");
-
-    service
-        .ends
-        .send(json!({"callEnd": {"code": 429, "subCode": 10110}}).to_string())
-        .expect("calling service");
-    assert_read_ends(&mut channel, 0x8453_0008, 0x80F).await;
+    (channel, host_channel)
 }

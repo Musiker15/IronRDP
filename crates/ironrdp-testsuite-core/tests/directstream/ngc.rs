@@ -176,3 +176,62 @@ fn call_end_comes_from_the_call_leg_end_callback_of_the_call() {
         None
     );
 }
+
+// oracle: reference Windows App 2.0.1750.0 DirectStream.dll as recorded in crates/ironrdp-directstream/PROTOCOL.md §When the connection fails
+// oracle: mutant conversationEnd callback not taken for an end; conversationEnd body read through a callEnd object
+#[test]
+fn call_end_comes_from_the_top_of_the_conversation_end_callback_body() {
+    let base = "https://trouter.example/v4/f/conn/csa";
+    let conversation_end = format!("{base}/outgoingConversation/call-1/conversationEnd?i=4");
+
+    assert_eq!(
+        CallEnd::from_callback(
+            &conversation_end,
+            "call-1",
+            r#"{"code": 410, "subCode": 3806, "phrase": "MediaError", "conversationUrl": "https://conv.example/c"}"#
+        ),
+        Some(CallEnd {
+            code: 410,
+            sub_code: 3806,
+            phrase: Some("MediaError".to_owned()),
+        })
+    );
+    // The conversation's end has no `callEnd` object, and a missing body leaves code and subcode 0.
+    assert_eq!(
+        CallEnd::from_callback(
+            &conversation_end,
+            "call-1",
+            r#"{"callEnd": {"code": 410, "subCode": 3806}}"#
+        ),
+        Some(call_end(0, 0))
+    );
+    assert_eq!(CallEnd::from_conversation_end_body(""), call_end(0, 0));
+    assert_eq!(CallEnd::from_conversation_end_body("[1]"), call_end(0, 0));
+    assert_eq!(disconnect_reason(call_end(0, 0).result_code()), 1);
+
+    let body = r#"{"code": 410, "subCode": 3806}"#;
+    assert_eq!(
+        CallEnd::from_callback(
+            &format!("{base}/outgoingConversation/call-2/conversationEnd"),
+            "call-1",
+            body
+        ),
+        None
+    );
+    assert_eq!(
+        CallEnd::from_callback(
+            &format!("{base}/outgoingConversation/call-1/conversationUpdate"),
+            "call-1",
+            body
+        ),
+        None
+    );
+    assert_eq!(
+        CallEnd::from_callback(
+            &format!("{base}/outgoingCallLeg/call-1/conversationEnd"),
+            "call-1",
+            body
+        ),
+        None
+    );
+}

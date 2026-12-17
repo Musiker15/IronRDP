@@ -154,6 +154,9 @@ pub fn callback_name<'a>(url: &'a str, call_id: &str) -> Option<&'a str> {
 /// Name of the call leg callback the call controller posts the end of the call to.
 pub const END_CALLBACK: &str = "end";
 
+/// Name of the conversation callback the conversation service posts the end of the conversation to.
+pub const CONVERSATION_END_CALLBACK: &str = "conversationEnd";
+
 /// `HRESULT` Windows App gives a call end whose code and subcode are not in its table.
 pub const UNMAPPED_CALL_END_RESULT: u32 = 0x8453_0001;
 
@@ -182,7 +185,8 @@ const CALL_END_RESULTS: [(u32, u32, u32, &str); 21] = [
     (500, 70084, 0x8453_0015, "DirectStreamServiceError"),
 ];
 
-/// How the call controller ended a call, as the body of the call leg's `end` callback says.
+/// How the calling service ended a call, as the body of the call leg's `end` callback or of the conversation's
+/// `conversationEnd` callback says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallEnd {
     /// The SIP-like status code, such as 487 for a call the user ended.
@@ -196,7 +200,7 @@ pub struct CallEnd {
 impl CallEnd {
     /// The end the media stack assumes for an `end` callback without a body: code 603 and subcode 0.
     ///
-    /// In some call states it assumes code 0 instead; which states those are was not recovered.
+    /// In call states 7 and 9 to 11 it assumes code 0 instead; `PROTOCOL.md` gives what is known of those states.
     pub const WITHOUT_BODY: Self = Self {
         code: 603,
         sub_code: 0,
@@ -212,9 +216,22 @@ impl CallEnd {
         let Ok(body) = serde_json::from_str::<Value>(body) else {
             return Self::WITHOUT_BODY;
         };
-        let call_end = &body["callEnd"];
+        Self::from_object(&body["callEnd"])
+    }
+
+    /// Reads the call end from the body of a `conversationEnd` callback.
+    ///
+    /// The body itself carries `code`, `subCode` and `phrase`.
+    /// Members that are missing or are not 32-bit unsigned numbers read as 0, and so does a body that is empty or not
+    /// JSON.
+    pub fn from_conversation_end_body(body: &str) -> Self {
+        let body = serde_json::from_str::<Value>(body).unwrap_or(Value::Null);
+        Self::from_object(&body)
+    }
+
+    fn from_object(object: &Value) -> Self {
         let number = |name: &str| {
-            call_end[name]
+            object[name]
                 .as_u64()
                 .and_then(|value| u32::try_from(value).ok())
                 .unwrap_or(0)
@@ -222,15 +239,19 @@ impl CallEnd {
         Self {
             code: number("code"),
             sub_code: number("subCode"),
-            phrase: call_end["phrase"].as_str().map(str::to_owned),
+            phrase: object["phrase"].as_str().map(str::to_owned),
         }
     }
 
-    /// The call end a Trouter request reports, when it is the `end` callback of the call leg of `call_id`.
+    /// The call end a Trouter request reports, when it is the `end` callback of the call leg of `call_id` or the
+    /// `conversationEnd` callback of its conversation.
     pub fn from_callback(url: &str, call_id: &str, body: &str) -> Option<Self> {
-        let call_leg_end = call_link_path(call_id, END_CALLBACK);
         let path = url.split('?').next().unwrap_or(url);
-        path.ends_with(&call_leg_end).then(|| Self::from_body(body))
+        if path.ends_with(&call_link_path(call_id, END_CALLBACK)) {
+            return Some(Self::from_body(body));
+        }
+        path.ends_with(&conversation_link_path(call_id, CONVERSATION_END_CALLBACK))
+            .then(|| Self::from_conversation_end_body(body))
     }
 
     /// The `HRESULT` Windows App reports for this end.

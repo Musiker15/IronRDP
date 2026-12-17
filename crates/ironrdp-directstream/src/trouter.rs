@@ -9,6 +9,7 @@
 
 use core::fmt;
 use core::fmt::Write as _;
+use core::time::Duration;
 
 use serde_json::{Map, Value};
 
@@ -89,13 +90,17 @@ pub struct ConnectRequest<'a> {
 
 impl ConnectRequest<'_> {
     /// The WebSocket URL: the connect URL with `wss` scheme and the `ccid` query parameter when reconnecting.
+    ///
+    /// A URL that already names a `ccid` keeps it.
     pub fn websocket_url(&self) -> String {
         let mut url = if let Some(rest) = self.url.strip_prefix("https://") {
             format!("wss://{rest}")
         } else {
             self.url.to_owned()
         };
-        if let Some(ccid) = self.ccid {
+        if let Some(ccid) = self.ccid
+            && !url.contains("ccid=")
+        {
             url.push(if url.contains('?') { '&' } else { '?' });
             url.push_str("ccid=");
             url.push_str(ccid);
@@ -403,6 +408,78 @@ impl ConnectionInfo {
         }
         url.push_str(path.trim_start_matches('/'));
         url
+    }
+}
+
+/// Schedules the connection attempts that follow a dropped Trouter connection, as the Windows App client does.
+///
+/// A connection or connection attempt that ends less than [`Self::QUICK_FAILURE`] after it started counts as a
+/// failure, and the next attempt waits for a delay that doubles with each failure in a row, from one second up to two
+/// minutes, moved by up to half of itself either way.
+/// One that ends later clears the failures, and the next attempt starts at once.
+/// The schedule never gives up.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Reconnect {
+    failures: u32,
+}
+
+impl Reconnect {
+    /// How long a connection must last for its end not to count as a failure.
+    pub const QUICK_FAILURE: Duration = Duration::from_secs(120);
+
+    /// Failures in a row from which an attempt drops the query of its URL.
+    pub const QUERY_FAILURES: u32 = 3;
+
+    /// How much longer than now the service must keep the previous connection for an attempt to return to its
+    /// `reconnectUrl`, in milliseconds.
+    pub const REUSE_MARGIN_MS: u64 = 3_600_000;
+
+    /// Failures in a row so far.
+    pub fn failures(&self) -> u32 {
+        self.failures
+    }
+
+    /// Records the end of a connection or connection attempt that started `lasted` ago, and returns how long to wait
+    /// before the next attempt.
+    ///
+    /// Only the low 10 bits of `random` count: they move the delay from half of it (0) to just under one and a half
+    /// times it (`0x3FF`).
+    pub fn next_delay(&mut self, lasted: Duration, random: u16) -> Duration {
+        if Self::QUICK_FAILURE <= lasted {
+            self.failures = 0;
+            return Duration::ZERO;
+        }
+        let base: i64 = match self.failures {
+            failures @ 0..7 => 1000 << failures,
+            _ => 120_000,
+        };
+        let delay = base + base * (i64::from(random & 0x3FF) - 512) / 1024;
+        self.failures = self.failures.saturating_add(1);
+        Duration::from_millis(u64::try_from(delay).unwrap_or(0))
+    }
+
+    /// The URL of the next attempt, to which [`ConnectRequest::websocket_url`] adds the previous connection's `ccid`.
+    ///
+    /// The attempt returns to the previous connection's `reconnectUrl` when its `se` is more than
+    /// [`Self::REUSE_MARGIN_MS`] after `now_unix_ms` and its `ttl` is not between 1 and 3599 seconds, and to
+    /// `connect_url` otherwise.
+    /// From [`Self::QUERY_FAILURES`] failures in a row on, the URL loses its query.
+    pub fn url<'a>(&self, connect_url: &'a str, previous: &'a ConnectionInfo, now_unix_ms: u64) -> &'a str {
+        // The client keeps `se` in whole seconds.
+        let reusable = previous
+            .se
+            .is_some_and(|se| now_unix_ms.saturating_add(Self::REUSE_MARGIN_MS) < se / 1000 * 1000)
+            && !(1..3600).contains(&previous.ttl);
+        let url = if reusable {
+            previous.reconnect_url.as_str()
+        } else {
+            connect_url
+        };
+        if Self::QUERY_FAILURES <= self.failures {
+            url.split('?').next().unwrap_or(url)
+        } else {
+            url
+        }
     }
 }
 

@@ -2708,7 +2708,7 @@ pub fn directstream_signaling_parse(data: &[u8]) {
     use ironrdp_directstream::orchestration::{self, ClientSettings, ServerCapabilities};
     use ironrdp_directstream::pin::{CertificatePin, Fingerprint};
     use ironrdp_directstream::sdp::{DataAnswer, DataProtocol, DataProtocols, IceCandidate, SessionDescription};
-    use ironrdp_directstream::trouter::{ConnectionInfo, Frame, TrouterRequest};
+    use ironrdp_directstream::trouter::{ConnectionInfo, DEFAULT_CONNECT_URL, Frame, Reconnect, TrouterRequest};
 
     let Some((&selector, rest)) = data.split_first() else {
         return;
@@ -2729,7 +2729,17 @@ pub fn directstream_signaling_parse(data: &[u8]) {
         1 => {
             if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
                 let _ = ClientSettings::from_json(&value);
-                let _ = ConnectionInfo::from_json(&value);
+                if let Ok(info) = ConnectionInfo::from_json(&value) {
+                    // A reconnection goes to a prefix of the reconnect URL or of the connect URL.
+                    let mut reconnect = Reconnect::default();
+                    for _ in 0..Reconnect::QUERY_FAILURES {
+                        let url = reconnect.url(DEFAULT_CONNECT_URL, &info, 0);
+                        assert!(info.reconnect_url.starts_with(url) || DEFAULT_CONNECT_URL.starts_with(url));
+                        let _ = reconnect.next_delay(core::time::Duration::ZERO, 0);
+                    }
+                    let url = reconnect.url(DEFAULT_CONNECT_URL, &info, 0);
+                    assert!(info.reconnect_url.starts_with(url) || DEFAULT_CONNECT_URL.starts_with(url));
+                }
                 if let Some(answer) = ngc::find_sdp_answer(&value) {
                     let _ = DataAnswer::from_sdp(answer);
                 }
@@ -2739,6 +2749,13 @@ pub fn directstream_signaling_parse(data: &[u8]) {
             let call_end = ngc::CallEnd::from_body(text);
             let _ = (call_end.result_code(), call_end.name());
             let _ = ngc::CallEnd::from_callback(text, "call", text);
+            let conversation_end = ngc::CallEnd::from_conversation_end_body(text);
+            let _ = (conversation_end.result_code(), conversation_end.name());
+            let _ = ngc::CallEnd::from_callback(
+                &ngc::conversation_link_path("call", ngc::CONVERSATION_END_CALLBACK),
+                "call",
+                text,
+            );
         }
         2 => {
             let Ok(frame) = Frame::parse(text) else {

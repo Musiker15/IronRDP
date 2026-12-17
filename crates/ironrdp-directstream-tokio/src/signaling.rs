@@ -3,22 +3,24 @@ use core::pin::Pin;
 use core::time::Duration;
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Instant, SystemTime};
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use ironrdp_directstream::ngc::{self, CallEnd, ConversationRequest};
-use ironrdp_directstream::session::TokenPurpose;
+use ironrdp_directstream::session::{CloseReason, TokenPurpose};
 use ironrdp_directstream::trouter::{
-    CONNECTED_EVENT, ConnectRequest, ConnectionInfo, Frame, FrameKind, TrouterAuth, TrouterRequest,
+    CONNECTED_EVENT, ConnectRequest, ConnectionInfo, Frame, FrameKind, Reconnect, TrouterAuth, TrouterRequest,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tracing::{debug, trace, warn};
 
-use crate::connect::{SessionAnswer, Signaling, StartSessionRequest};
+use crate::connect::{ConnectFailure, SessionAnswer, Signaling, StartSessionRequest};
 use crate::termination::{SessionTermination, SessionTerminator, session_termination};
 
 /// A byte stream a WebSocket runs over, usually TLS over TCP.
@@ -72,15 +74,17 @@ impl Ic3Config {
 ///
 /// Login opens the Trouter WebSocket and waits for its connection description; starting the session posts a
 /// conversation request carrying the SDP offer and waits for the session host's answer on a Trouter callback.
-/// The call leg's `end` callback reports the end of the session through [`Signaling::termination`], whose
-/// terminations keep the Trouter connection open after this value is dropped.
+/// The call leg's `end` callback and the conversation's `conversationEnd` callback report the end of the session
+/// through [`Signaling::termination`], whose terminations keep the Trouter connection open after this value is
+/// dropped.
+/// A dropped Trouter connection is reconnected on the schedule of [`Reconnect`], with the login's token.
 // UNTESTED: against the Microsoft calling service. Which authentication header the service expects from a
 // DirectStream client (an Entra ID bearer token or a Skype token from a token exchange) is not recovered; this driver
 // sends the Entra ID token as a bearer token.
 pub struct Ic3Signaling {
     config: Ic3Config,
     http: reqwest::Client,
-    connector: StreamConnector,
+    connector: Arc<StreamConnector>,
     tokens: TokenSource,
     client_mri: Option<String>,
     token: Option<String>,
@@ -101,9 +105,29 @@ impl fmt::Debug for Ic3Signaling {
 }
 
 struct TrouterSession {
-    info: ConnectionInfo,
+    /// The description of the current connection, which a reconnection replaces.
+    info: Arc<Mutex<ConnectionInfo>>,
     requests: mpsc::Receiver<TrouterRequest>,
     task: Arc<TrouterTask>,
+}
+
+type TrouterSocket = WebSocketStream<Box<dyn WebSocketStreamIo>>;
+
+/// What a Trouter connection attempt needs.
+struct TrouterDialer {
+    config: Ic3Config,
+    connector: Arc<StreamConnector>,
+    token: String,
+}
+
+/// The Trouter connection's state that outlives each connection.
+struct TrouterLink {
+    dialer: TrouterDialer,
+    info: Arc<Mutex<ConnectionInfo>>,
+    /// The call the Trouter connection reports the end of.
+    call_id: Arc<Mutex<Option<String>>>,
+    terminator: SessionTerminator,
+    requests: mpsc::Sender<TrouterRequest>,
 }
 
 /// Serves the Trouter connection until the last holder drops it.
@@ -121,7 +145,7 @@ impl Ic3Signaling {
         Self {
             config,
             http,
-            connector,
+            connector: Arc::new(connector),
             tokens,
             client_mri: None,
             token: None,
@@ -132,21 +156,55 @@ impl Ic3Signaling {
         }
     }
 
-    /// The Trouter connection description, once logged in.
-    pub fn connection_info(&self) -> Option<&ConnectionInfo> {
-        self.trouter.as_ref().map(|session| &session.info)
+    /// The description of the current Trouter connection, once logged in.
+    pub fn connection_info(&self) -> Option<ConnectionInfo> {
+        self.trouter
+            .as_ref()
+            .map(|session| session.info.lock().unwrap_or_else(PoisonError::into_inner).clone())
     }
 
     async fn open_trouter(&self, token: &str) -> io::Result<TrouterSession> {
+        let dialer = TrouterDialer {
+            config: self.config.clone(),
+            connector: Arc::clone(&self.connector),
+            token: token.to_owned(),
+        };
+        let (socket, info) = dialer.connect(&self.config.trouter_url, 1, None).await?;
+        let info = Arc::new(Mutex::new(info));
+        let (requests_tx, requests_rx) = mpsc::channel(32);
+        let link = TrouterLink {
+            dialer,
+            info: Arc::clone(&info),
+            call_id: Arc::clone(&self.call_id),
+            terminator: self.terminator.clone(),
+            requests: requests_tx,
+        };
+        let task = tokio::spawn(link.run(socket));
+        Ok(TrouterSession {
+            info,
+            requests: requests_rx,
+            task: Arc::new(TrouterTask(task)),
+        })
+    }
+}
+
+impl TrouterDialer {
+    /// Opens a Trouter connection to `url` and waits for its description.
+    async fn connect(
+        &self,
+        url: &str,
+        attempt: u32,
+        ccid: Option<&str>,
+    ) -> io::Result<(TrouterSocket, ConnectionInfo)> {
         let correlation_id = uuid::Uuid::new_v4().to_string();
         let request = ConnectRequest {
-            url: &self.config.trouter_url,
-            auth: TrouterAuth::Bearer(token.to_owned()),
+            url,
+            auth: TrouterAuth::Bearer(self.token.clone()),
             user_agent: &self.config.user_agent,
             trouter_client: &self.config.trouter_client,
             correlation_id: &correlation_id,
-            attempt: 1,
-            ccid: None,
+            attempt,
+            ccid,
             registration: None,
         };
         let url = request.websocket_url();
@@ -198,73 +256,113 @@ impl Ic3Signaling {
                 _ => {}
             }
         };
-        debug!(surl = %info.surl, "Trouter connected");
+        debug!(surl = %info.surl, attempt, "Trouter connected");
+        Ok((socket, info))
+    }
+}
 
-        let (requests_tx, requests_rx) = mpsc::channel(32);
-        let call_id = Arc::clone(&self.call_id);
-        let terminator = self.terminator.clone();
-        let task = tokio::spawn(async move {
-            while let Some(message) = socket.next().await {
-                let text = match message {
-                    Ok(Message::Text(text)) => text,
-                    Ok(Message::Close(_)) | Err(_) => break,
-                    Ok(_) => continue,
-                };
-                let Ok(frame) = Frame::parse(text.as_str()) else {
-                    continue;
-                };
-                let reply = match frame.kind {
-                    FrameKind::Heartbeat => Some(Frame::heartbeat()),
-                    FrameKind::Message | FrameKind::Json => match TrouterRequest::from_json(&frame.data) {
-                        Ok(request) => {
-                            let reply = request.respond(200, "");
-                            let call_end = {
-                                let call_id = call_id.lock().unwrap_or_else(PoisonError::into_inner);
-                                call_id
-                                    .as_deref()
-                                    .and_then(|call_id| CallEnd::from_callback(&request.url, call_id, &request.body))
-                            };
-                            if let Some(call_end) = call_end {
-                                let code = call_end.result_code();
-                                debug!(
-                                    end_code = call_end.code,
-                                    sub_code = call_end.sub_code,
-                                    phrase = ?call_end.phrase,
-                                    name = ?call_end.name(),
-                                    code = format_args!("{code:#010x}"),
-                                    "Calling service ended the call"
-                                );
-                                terminator.terminate(code);
-                            }
-                            // Nothing reads the requests once the session started, so a full or closed queue drops
-                            // them rather than stopping the connection.
-                            if let Err(error) = requests_tx.try_send(request) {
-                                trace!(%error, "Dropping a Trouter request");
-                            }
-                            Some(reply)
-                        }
-                        Err(error) => {
-                            trace!(%error, "Ignoring a Trouter message that is not a request");
-                            None
-                        }
-                    },
-                    FrameKind::Disconnect => break,
-                    _ => None,
-                };
-                if let Some(reply) = reply
-                    && socket.send(Message::text(reply.encode())).await.is_err()
-                {
-                    break;
-                }
-            }
+impl TrouterLink {
+    /// Serves the Trouter connection, and reconnects it whenever it drops.
+    #[expect(
+        clippy::infinite_loop,
+        reason = "the task serves the connection until the last holder of its handle aborts it"
+    )]
+    async fn run(self, mut socket: TrouterSocket) {
+        let mut reconnect = Reconnect::default();
+        let mut attempt = 1;
+        let mut started = Instant::now();
+        loop {
+            self.serve(&mut socket).await;
             let _ = socket.send(Message::text(Frame::close().encode())).await;
-        });
+            socket = loop {
+                let [low, high, ..] = uuid::Uuid::new_v4().into_bytes();
+                let delay = reconnect.next_delay(started.elapsed(), u16::from_le_bytes([low, high]));
+                debug!(
+                    ?delay,
+                    failures = reconnect.failures(),
+                    "Trouter connection ended; reconnecting"
+                );
+                tokio::time::sleep(delay).await;
+                attempt += 1;
+                started = Instant::now();
+                let previous = self.info.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                let now = SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX));
+                let url = reconnect.url(&self.dialer.config.trouter_url, &previous, now);
+                // UNTESTED: that the service accepts the login's token for as long as the session lasts, and that it
+                // delivers the call's callbacks to the new connection when it gives that connection another `surl`.
+                match self.dialer.connect(url, attempt, Some(&previous.ccid)).await {
+                    Ok((socket, info)) => {
+                        if info.surl != previous.surl {
+                            // The call's callback links still name the previous `surl`.
+                            warn!(previous = %previous.surl, surl = %info.surl, "Trouter reconnected under another surl");
+                        }
+                        *self.info.lock().unwrap_or_else(PoisonError::into_inner) = info;
+                        break socket;
+                    }
+                    Err(error) => debug!(%error, attempt, "Trouter connection attempt failed"),
+                }
+            };
+        }
+    }
 
-        Ok(TrouterSession {
-            info,
-            requests: requests_rx,
-            task: Arc::new(TrouterTask(task)),
-        })
+    /// Answers the requests of one Trouter connection until it ends, reporting the end of the call.
+    async fn serve(&self, socket: &mut TrouterSocket) {
+        while let Some(message) = socket.next().await {
+            let text = match message {
+                Ok(Message::Text(text)) => text,
+                Ok(Message::Close(_)) | Err(_) => break,
+                Ok(_) => continue,
+            };
+            let Ok(frame) = Frame::parse(text.as_str()) else {
+                continue;
+            };
+            let reply = match frame.kind {
+                FrameKind::Heartbeat => Some(Frame::heartbeat()),
+                FrameKind::Message | FrameKind::Json => match TrouterRequest::from_json(&frame.data) {
+                    Ok(request) => {
+                        let reply = request.respond(200, "");
+                        let call_end = {
+                            let call_id = self.call_id.lock().unwrap_or_else(PoisonError::into_inner);
+                            call_id
+                                .as_deref()
+                                .and_then(|call_id| CallEnd::from_callback(&request.url, call_id, &request.body))
+                        };
+                        if let Some(call_end) = call_end {
+                            let code = call_end.result_code();
+                            debug!(
+                                url = %request.url,
+                                end_code = call_end.code,
+                                sub_code = call_end.sub_code,
+                                phrase = ?call_end.phrase,
+                                name = ?call_end.name(),
+                                code = format_args!("{code:#010x}"),
+                                "Calling service ended the call"
+                            );
+                            self.terminator.terminate(code);
+                        }
+                        // Nothing reads the requests once the session started, so a full or closed queue drops
+                        // them rather than stopping the connection.
+                        if let Err(error) = self.requests.try_send(request) {
+                            trace!(%error, "Dropping a Trouter request");
+                        }
+                        Some(reply)
+                    }
+                    Err(error) => {
+                        trace!(%error, "Ignoring a Trouter message that is not a request");
+                        None
+                    }
+                },
+                FrameKind::Disconnect => break,
+                _ => None,
+            };
+            if let Some(reply) = reply
+                && socket.send(Message::text(reply.encode())).await.is_err()
+            {
+                break;
+            }
+        }
     }
 }
 
@@ -300,13 +398,14 @@ impl Signaling for Ic3Signaling {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "orchestration gave no client MRI"))?;
         let call_id = uuid::Uuid::new_v4().to_string();
         *self.call_id.lock().unwrap_or_else(PoisonError::into_inner) = Some(call_id.clone());
+        let surl = session.info.lock().unwrap_or_else(PoisonError::into_inner).surl.clone();
         let body = ConversationRequest {
             from_id,
             endpoint_id: &self.config.endpoint_id,
             to_id: request.target_id,
             call_id: &call_id,
             offer: request.offer,
-            surl: &session.info.surl,
+            surl: &surl,
             avd_properties: request.avd_properties,
         }
         .to_json();
@@ -343,17 +442,16 @@ impl Signaling for Ic3Signaling {
                     trace!(url = %request.url, "Ignoring a Trouter request for another callback");
                     continue;
                 };
+                // The Trouter connection reports this end through the termination too.
+                if let Some(call_end) = CallEnd::from_callback(&request.url, &call_id, &request.body) {
+                    let code = call_end.result_code();
+                    return Err(ConnectFailure::Closed(CloseReason::SessionTerminated(code)).into());
+                }
                 let Ok(value) = serde_json::from_str::<serde_json::Value>(&request.body) else {
                     continue;
                 };
                 if let Some(sdp) = ngc::find_sdp_answer(&value) {
                     return Ok(SessionAnswer { sdp: sdp.to_owned() });
-                }
-                if name == "end" || name == "conversationEnd" {
-                    return Err(io::Error::new(
-                        io::ErrorKind::ConnectionAborted,
-                        "calling service ended the call before answering",
-                    ));
                 }
                 debug!(%name, "Calling service callback without an answer");
             }
